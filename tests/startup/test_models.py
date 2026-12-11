@@ -25,10 +25,15 @@ def test_returns_chat_completion_models_per_provider(patch_get):
         {
             "providers": {
                 "openai": {
-                    "chat_completion": ["gpt-a", "gpt-b"],
-                    "embedding": ["embed-a"],
+                    "chat_completion": [
+                        {"model_id": "gpt-a", "name": "GPT-A"},
+                        {"model_id": "gpt-b", "name": "GPT-B"},
+                    ],
+                    "vector_embedding": [{"model_id": "embed-a", "name": "EMBED-A"}],
                 },
-                "anthropic": {"chat_completion": ["claude-a"]},
+                "anthropic": {
+                    "chat_completion": [{"model_id": "claude-a", "name": "CLAUDE-A"}]
+                },
             }
         },
     )
@@ -36,7 +41,10 @@ def test_returns_chat_completion_models_per_provider(patch_get):
     models = get_models("secret-key")
 
     assert models == AvailableModels(
-        providers={"openai": ["gpt-a", "gpt-b"], "anthropic": ["claude-a"]}
+        providers={
+            "openai": {"gpt-a": "GPT-A", "gpt-b": "GPT-B"},
+            "anthropic": {"claude-a": "CLAUDE-A"},
+        }
     )
 
 
@@ -44,8 +52,10 @@ def test_skips_providers_without_chat_completion_models(patch_get):
     patch_get(
         {
             "providers": {
-                "openai": {"chat_completion": ["gpt-a"]},
-                "embed-only": {"embedding": ["embed-a"]},
+                "openai": {"chat_completion": [{"model_id": "gpt-a", "name": "GPT-A"}]},
+                "embed-only": {
+                    "vector_embedding": [{"model_id": "embed-a", "name": "EMBED-A"}]
+                },
                 "empty": {"chat_completion": []},
             }
         },
@@ -53,7 +63,44 @@ def test_skips_providers_without_chat_completion_models(patch_get):
 
     models = get_models("secret-key")
 
-    assert models.providers == {"openai": ["gpt-a"]}
+    assert models.providers == {"openai": {"gpt-a": "GPT-A"}}
+
+
+def test_model_without_display_name_is_named_by_its_id(patch_get):
+    patch_get(
+        {
+            "providers": {
+                "openai": {
+                    "chat_completion": [
+                        {"model_id": "gpt-a", "name": None},
+                        {"model_id": "gpt-b"},
+                    ]
+                }
+            }
+        },
+    )
+
+    models = get_models("secret-key")
+
+    assert models.providers == {"openai": {"gpt-a": "gpt-a", "gpt-b": "gpt-b"}}
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [("gpt-a", "gpt-a"), ("GPT A", "gpt-a"), ("gpt a", "gpt-a"), ("GPT-A", None)],
+)
+def test_find_model_by_id_or_display_name(typed, expected):
+    models = AvailableModels({"openai": {"gpt-a": "GPT A"}})
+
+    assert models.find_model("openai", typed) == expected
+    assert models.find_model("other", typed) is None
+
+
+def test_display_name_falls_back_to_the_id():
+    models = AvailableModels({"openai": {"gpt-a": "GPT A"}})
+
+    assert models.display_name("openai", "gpt-a") == "GPT A"
+    assert models.display_name("openai", "gone") == "gone"
 
 
 def test_returns_empty_when_no_providers(patch_get):

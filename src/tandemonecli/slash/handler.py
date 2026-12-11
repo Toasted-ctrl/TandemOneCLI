@@ -1,7 +1,7 @@
 """Slash command handler for model selection workflow."""
 
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from tandemonecli.config.defaults import Defaults, DefaultsError, save_defaults
 from tandemonecli.startup.models import AvailableModels
@@ -28,6 +28,20 @@ def command_markup(usage: str) -> str:
 def bullet_list(items: Iterable[str]) -> str:
     """Format items as an indented bullet list, one per line."""
     return "\n".join(f"  • {safe_markup(item)}" for item in items)
+
+
+def model_label(model_id: str, name: str) -> str:
+    """Show a model by its display name, with the ID you type after it, dimmed."""
+    if name == model_id:
+        return safe_markup(model_id)
+    return f"{safe_markup(name)} [dim]({safe_markup(model_id)})[/dim]"
+
+
+def model_list(models: Mapping[str, str]) -> str:
+    """Format models (ID to display name) as an indented bullet list."""
+    return "\n".join(
+        f"  • {model_label(model_id, name)}" for model_id, name in models.items()
+    )
 
 
 def selection(defaults: Defaults) -> str:
@@ -212,7 +226,7 @@ class SlashHandler:
             return CommandResponse(
                 f"Selected provider: [bold]{safe_markup(arg)}[/bold]\n\n"
                 "[bold]Available models:[/bold]\n"
-                f"{bullet_list(self.models.providers[arg])}\n\n"
+                f"{model_list(self.models.providers[arg])}\n\n"
                 f"Select one with {command_markup('/model <name>')}"
             )
         else:
@@ -230,13 +244,17 @@ class SlashHandler:
                 message_type="error",
             )
 
-        if arg and arg in self.models.providers[self.state.selected_provider]:
-            self.state.selected_model = arg
+        provider = self.state.selected_provider
+        model_id = self.models.find_model(provider, arg) if arg else None
+        if model_id:
+            self.state.selected_model = model_id
+            name = self.models.display_name(provider, model_id)
             return CommandResponse(
-                f"Selected model: [bold]{arg}[/bold] from provider [bold]{self.state.selected_provider}[/bold]"
+                f"Selected model: [bold]{model_label(model_id, name)}[/bold] "
+                f"from provider [bold]{safe_markup(provider)}[/bold]"
             )
         else:
-            available = ", ".join(self.models.providers[self.state.selected_provider])
+            available = ", ".join(self.models.providers[provider])
             return CommandResponse(
                 f"[red]Error: Model '{arg}' not found for {self.state.selected_provider}. Available: {available}[/red]",
                 message_type="error",

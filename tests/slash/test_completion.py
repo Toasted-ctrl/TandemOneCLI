@@ -73,7 +73,7 @@ def test_provider_lists_every_provider(completer):
 
 
 def test_provider_is_completed_in_the_case_the_api_uses(state):
-    models = AvailableModels({"OpenAI": ["gpt-5"]})
+    models = AvailableModels({"OpenAI": {"gpt-5": "GPT-5"}})
     completer = SlashCompleter(lambda: models, lambda: state)
 
     assert complete(completer, "/provider open") == ["/provider OpenAI"]
@@ -87,6 +87,25 @@ def test_model_lists_the_models_of_the_selected_provider(completer, state):
     assert complete(completer, "/model gpt-b") == ["/model gpt-b"]
 
 
+def test_model_shows_display_names_beside_the_ids(completer, state):
+    state.selected_provider = "openai"
+
+    metas = [
+        fragment_list_to_text(c.display_meta)
+        for c in completer.get_completions(Document("/model "), CompleteEvent())
+    ]
+
+    assert metas == ["GPT A", "GPT B"]
+
+
+def test_model_matches_display_names_and_completes_the_id(state):
+    models = AvailableModels({"zai": {"glm-5.4": "GLM-5.4", "glm-5.3": "Flash"}})
+    completer = SlashCompleter(lambda: models, lambda: state)
+    state.selected_provider = "zai"
+
+    assert complete(completer, "/model fla") == ["/model glm-5.3"]
+
+
 def test_model_lists_nothing_without_a_provider(completer):
     assert complete(completer, "/model ") == []
 
@@ -96,7 +115,7 @@ def test_completer_uses_the_current_models_and_selection(state):
     completer = SlashCompleter(lambda: models, lambda: state)
     assert complete(completer, "/provider ") == []
 
-    models = AvailableModels({"later": ["m"]})
+    models = AvailableModels({"later": {"m": "m"}})
     state.selected_provider = "later"
 
     assert complete(completer, "/provider ") == ["/provider later"]
@@ -111,7 +130,7 @@ def test_no_completion_after_the_argument_or_for_other_commands(completer, text)
 
 
 def test_names_from_the_api_are_shown_without_control_characters(state):
-    models = AvailableModels({"evil\x1b[2J": []})
+    models = AvailableModels({"evil\x1b[2J": {}})
     completer = SlashCompleter(lambda: models, lambda: state)
 
     (completion,) = completer.get_completions(Document("/provider "), CompleteEvent())

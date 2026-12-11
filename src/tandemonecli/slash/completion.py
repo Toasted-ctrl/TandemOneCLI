@@ -1,7 +1,8 @@
 """Completion for slash commands and their arguments, in the input line.
 
 Typing ``/`` lists the commands with what they do. After ``/provider `` come the
-available providers, and after ``/model `` the models of the selected provider.
+available providers, and after ``/model `` the models of the selected provider,
+with their display names beside them.
 Names match whatever their case, and are completed in the case the API uses,
 which the commands need.
 """
@@ -63,17 +64,25 @@ class SlashCompleter(Completer):
             )
 
     def _arguments(self, command: str, typed: str) -> Iterator[Completion]:
-        names: Iterable[str] = ()
+        # The name to complete, and the display name shown beside it, if any
+        names: Iterable[tuple[str, str]] = ()
         if command == "/provider":
-            names = self.models().providers
+            names = ((provider, provider) for provider in self.models().providers)
         elif command == "/model":
             provider = self.state().selected_provider
-            names = self.models().providers.get(provider or "", [])
-        for name in names:
-            if name.lower().startswith(typed.lower()):
+            names = self.models().providers.get(provider or "", {}).items()
+        prefix = typed.lower()
+        for name, display_name in names:
+            # A model matches by its ID or its display name; the ID is completed
+            if any(n.lower().startswith(prefix) for n in (name, display_name)):
                 yield Completion(
                     name,
                     start_position=-len(typed),
                     # Names come from the API, so they can't control the terminal
                     display=[("class:completion.argument", strip_control_chars(name))],
+                    display_meta=(
+                        strip_control_chars(display_name)
+                        if display_name != name
+                        else None
+                    ),
                 )

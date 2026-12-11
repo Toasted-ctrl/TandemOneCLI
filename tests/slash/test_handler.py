@@ -11,6 +11,7 @@ from tandemonecli.slash.handler import (
     SlashState,
     bullet_list,
     command_markup,
+    model_list,
 )
 from tandemonecli.startup.models import AvailableModels
 
@@ -115,7 +116,9 @@ def test_provider_selects_provider_and_lists_models(handler):
     assert response is not None
     assert response.message_type == "normal"
     assert "Selected provider: [bold]openai[/bold]" in response.message
-    assert "  • gpt-a\n  • gpt-b" in response.message
+    assert (
+        "  • GPT A [dim](gpt-a)[/dim]\n  • GPT B [dim](gpt-b)[/dim]" in response.message
+    )
     assert command_markup("/model <name>") in response.message
     assert handler.state.selected_provider == "openai"
 
@@ -124,7 +127,7 @@ def test_provider_lists_only_its_own_models(handler):
     response = handler.handle("/provider anthropic")
 
     assert response is not None
-    assert "  • claude-a" in response.message
+    assert "  • Claude A [dim](claude-a)[/dim]" in response.message
     assert "gpt-a" not in response.message
 
 
@@ -183,9 +186,44 @@ def test_model_selects_model_from_current_provider(handler):
     response = handler.handle("/model gpt-b")
 
     assert response == CommandResponse(
-        "Selected model: [bold]gpt-b[/bold] from provider [bold]openai[/bold]"
+        "Selected model: [bold]GPT B [dim](gpt-b)[/dim][/bold] "
+        "from provider [bold]openai[/bold]"
     )
     assert handler.state.selected_model == "gpt-b"
+
+
+@pytest.mark.parametrize("typed", ["GPT B", "gpt b"])
+def test_model_can_be_selected_by_display_name(handler, typed):
+    handler.handle("/provider openai")
+
+    response = handler.handle(f"/model {typed}")
+
+    assert response is not None
+    assert response.message_type == "normal"
+    # The ID is selected, since that's what the API needs
+    assert handler.state.selected_model == "gpt-b"
+
+
+def test_model_id_must_match_exactly(handler):
+    handler.handle("/provider openai")
+
+    response = handler.handle("/model GPT-B")
+
+    assert response is not None
+    assert response.message_type == "error"
+    assert handler.state.selected_model is None
+
+
+def test_model_list_shows_display_names_with_ids():
+    assert model_list({"glm-5.4": "GLM-5.4", "same": "same"}) == (
+        "  • GLM-5.4 [dim](glm-5.4)[/dim]\n  • same"
+    )
+
+
+def test_model_list_escapes_names_from_the_api():
+    assert model_list({"m[x]": "[bold]M\x1b[2J"}) == (
+        "  • \\[bold]M[2J [dim](m\\[x])[/dim]"
+    )
 
 
 def test_model_from_other_provider_returns_error(handler):

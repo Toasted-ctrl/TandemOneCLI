@@ -44,8 +44,8 @@ def defaults_file(monkeypatch, tmp_path) -> Path:
 def available_models() -> AvailableModels:
     return AvailableModels(
         providers={
-            "openai": ["gpt-a", "gpt-b"],
-            "anthropic": ["claude-a"],
+            "openai": {"gpt-a": "GPT A", "gpt-b": "GPT B"},
+            "anthropic": {"claude-a": "Claude A"},
         }
     )
 

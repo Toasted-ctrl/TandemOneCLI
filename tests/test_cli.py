@@ -226,7 +226,7 @@ def test_slash_command_output_is_printed(monkeypatch, console, fake_api):
     output, _ = run(monkeypatch, console, ["/provider openai", "exit"])
 
     assert "Selected provider: openai" in output
-    assert "Available models:\n  • gpt-a\n  • gpt-b" in output
+    assert "Available models:\n  • GPT A (gpt-a)\n  • GPT B (gpt-b)" in output
 
 
 def test_bare_slash_does_not_crash(monkeypatch, console, fake_api):
@@ -475,7 +475,7 @@ def test_status_line_strips_control_characters_from_names(
     monkeypatch, console, fake_api
 ):
     fake_api["get_models"].return_value = AvailableModels(
-        providers={"[x]\x1b[2J": ["m[b]\x07"]}
+        providers={"[x]\x1b[2J": {"m[b]\x07": "m[b]\x07"}}
     )
 
     _, fake_prompt = run(
@@ -581,7 +581,7 @@ def test_escape_closes_the_menu_right_away(available_models):
 
 
 def test_enter_sends_what_you_typed_if_no_completion_is_picked():
-    models = AvailableModels({"openai": ["gpt-a-mini", "gpt-a"]})
+    models = AvailableModels({"openai": {"gpt-a-mini": "GPT A Mini", "gpt-a": "GPT A"}})
     state = SlashState(selected_provider="openai")
 
     # gpt-a-mini also matches, and comes first, but wasn't picked
