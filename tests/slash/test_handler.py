@@ -437,6 +437,33 @@ def test_web_toggles_web_search(handler):
     assert "disabled" in disabled.message
 
 
+# --- /auto -------------------------------------------------------------------
+
+
+def test_auto_mode_is_off_by_default(handler):
+    assert handler.state.auto_approve is False
+
+
+def test_auto_toggles_auto_mode(handler):
+    enabled = handler.handle("/auto")
+    assert handler.state.auto_approve is True
+    assert "Auto mode on" in enabled.message
+
+    disabled = handler.handle("/auto")
+    assert handler.state.auto_approve is False
+    assert "Auto mode off" in disabled.message
+
+
+def test_auto_mode_is_not_saved_as_a_default(handler):
+    select_gpt_a(handler)
+    handler.handle("/auto")
+
+    handler.handle("/set-default")
+
+    # Only ever on because you turned it on in this session
+    assert load_defaults() == Defaults(provider="openai", model="gpt-a", web=False)
+
+
 # --- /max-tokens --------------------------------------------------------------------
 
 

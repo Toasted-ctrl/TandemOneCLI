@@ -164,6 +164,11 @@ Rules are saved in `~/.config/tandemone/permissions.json`, which you can also ed
 for example to remove a rule or add one for every project. See
 [Allowed commands](README.md#allowed-commands) for the format.
 
+To stop being asked, type `/auto`. Until you type `/auto` again or restart the CLI,
+every command runs straight away, marked `Running command in auto mode:`, and a red
+`auto` badge shows in the status line. Commands still run in the sandbox. Auto mode
+isn't saved with `/set-default`.
+
 Only approve commands you have read and trust. Allowing a command that runs project
 code, such as `uv run pytest` or `npm test`, lets the model run anything inside the
 sandbox, because it can change that code.
@@ -178,6 +183,7 @@ sandbox, because it can change that code.
 | `/clear`               | Clear the current provider and model selection        |
 | `/help`                | Show each command and what it does                    |
 | `/web`                 | Turn web search for the model on or off               |
+| `/auto`                | Run the model's commands without asking; on or off    |
 | `/max-tokens <tokens>` | Limit the reply length in tokens; no number resets it |
 | `/set-default`         | Start with the current model and web search           |
 | `exit` or `Ctrl+C`     | Quit the CLI                                          |

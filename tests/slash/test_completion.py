@@ -46,6 +46,10 @@ def test_command_names_match_whatever_their_case(completer):
     assert complete(completer, "/WE") == ["/web"]
 
 
+def test_auto_is_completed(completer):
+    assert complete(completer, "/au") == ["/auto"]
+
+
 def test_commands_without_an_argument_get_no_space(completer):
     assert complete(completer, "/new") == ["/new"]
 
