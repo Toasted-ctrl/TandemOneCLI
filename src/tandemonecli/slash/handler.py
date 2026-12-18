@@ -74,6 +74,10 @@ COMMANDS: tuple[CommandInfo, ...] = (
     CommandInfo("/help", "Show this help"),
     CommandInfo("/web", "Toggle web search for the model on or off"),
     CommandInfo(
+        "/auto",
+        "Toggle auto mode: run the model's commands without asking for approval",
+    ),
+    CommandInfo(
         "/max-tokens <tokens>",
         "Limit how many tokens the model may reply with; no number resets it",
     ),
@@ -105,6 +109,9 @@ class SlashState:
     web: bool = False
     # Most tokens the model may generate per reply; None leaves it to the model
     max_output_tokens: Optional[int] = None
+    # Whether commands that need approval run without asking; never saved, so
+    # it's only ever on because you turned it on in this session
+    auto_approve: bool = False
 
 
 @dataclass
@@ -163,6 +170,9 @@ class SlashHandler:
 
         elif command == "web":
             return self._handle_web_search()
+
+        elif command == "auto":
+            return self._handle_auto()
 
         elif command == "max-tokens":
             return self._handle_max_tokens(arg)
@@ -281,6 +291,17 @@ class SlashHandler:
         if self.state.web:
             return CommandResponse("[bold green]✓ Web search enabled[/bold green]")
         return CommandResponse("[dim]Web search disabled[/dim]")
+
+    def _handle_auto(self) -> CommandResponse:
+        """Handle /auto command: toggle running commands without approval."""
+        self.state.auto_approve = not self.state.auto_approve
+        if self.state.auto_approve:
+            return CommandResponse(
+                "[bold red]Auto mode on:[/bold red] the model's commands now run "
+                "without asking, still inside the sandbox. Type "
+                f"{command_markup('/auto')} again to turn it off."
+            )
+        return CommandResponse("[dim]Auto mode off: commands need approval again[/dim]")
 
     def _handle_max_tokens(self, arg: Optional[str]) -> CommandResponse:
         """Handle /max-tokens command: set or reset the max output tokens."""

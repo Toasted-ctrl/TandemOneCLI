@@ -175,6 +175,17 @@ Be careful which commands you allow. A rule like `uv run pytest`, `npm test` or 
 runs code from the project, which the model can change in another command, so allowing
 it lets the model run anything inside the sandbox.
 
+### Auto mode
+
+Type `/auto` to run every command the model asks for without asking you first. Commands
+are still shown, marked `Running command in auto mode:`, and they still run in the
+sandbox; if it can't be used, commands still don't run. A red `auto` badge shows in the
+status line while it's on. Type `/auto` again to turn it off.
+
+Auto mode is off whenever the CLI starts, and `/set-default` doesn't save it, so it's
+only ever on because you turned it on. It doesn't save rules either: once you turn it
+off, commands need approval again as before.
+
 ## Project structure
 
 ```text

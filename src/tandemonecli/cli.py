@@ -78,6 +78,7 @@ INPUT_STYLE = Style.from_dict(
         "status.hint": "ansibrightblack",
         "status.web": "bold ansiblack bg:ansigreen",
         "status.tokens": "bold ansiblack bg:ansiyellow",
+        "status.auto": "bold ansiwhite bg:ansired",
         # The line between the input and the status line, like the one above
         "rule": "dim",
         # The completion menu in the terminal's own colours, instead of
@@ -100,6 +101,7 @@ STATUS_COLOURS = {
     "hint": "dim",
     "web": "bold black on green",
     "tokens": "bold black on yellow",
+    "auto": "bold white on red",
 }
 
 
@@ -149,15 +151,26 @@ def confirm_command(command: str, rule: str | None = None) -> str:
         return "n"
 
 
-def approve_command(command: str) -> bool:
+def run_in_auto_mode(command: str) -> bool:
+    """Show a command that runs without asking, because auto mode is on."""
+    console.print("[bold red]Running command in auto mode:[/bold red]")
+    print_command(command, style="bold")
+    return True
+
+
+def approve_command(command: str, auto: bool = False) -> bool:
     """Return whether a command may run: because it's allowed, or the user approves.
 
-    Allowed commands are shown, but run without asking. If the permissions file
-    is broken, every command needs approval and no rules can be saved.
+    Allowed commands are shown, but run without asking. In ``auto`` mode, every
+    other command is shown and runs without asking too. If the permissions file
+    is broken, every command needs approval (unless in auto mode) and no rules
+    can be saved.
     """
     try:
         permissions = load_permissions()
     except PermissionsError as e:
+        if auto:
+            return run_in_auto_mode(command)
         console.print(
             f"[yellow]Asking for every command, because {safe_markup(str(e))}[/yellow]"
         )
@@ -167,6 +180,9 @@ def approve_command(command: str) -> bool:
         console.print("[dim]Running allowed command:[/dim]")
         print_command(command, style="dim bold")
         return True
+
+    if auto:
+        return run_in_auto_mode(command)
 
     rule = suggest_rule(command)
     answer = confirm_command(command, rule)
@@ -211,20 +227,21 @@ def show_bash_result(result: BashResult) -> None:
         console.print("[green]✓ Succeeded[/green]")
 
 
-def run_tool_call(call: ToolCall) -> ToolResult:
+def run_tool_call(call: ToolCall, auto: bool = False) -> ToolResult:
     """Run a tool call of the model, if the user approves it, and return its result.
 
     Every call gets a result, even an unknown or declined one, because the model
     waits for the results of all its calls before it continues. A blank line
-    follows each call, to set it apart from the next one.
+    follows each call, to set it apart from the next one. In ``auto`` mode,
+    commands run without asking (see ``approve_command``).
     """
     try:
-        return _run_tool_call(call)
+        return _run_tool_call(call, auto)
     finally:
         console.print()
 
 
-def _run_tool_call(call: ToolCall) -> ToolResult:
+def _run_tool_call(call: ToolCall, auto: bool) -> ToolResult:
     if call.name != BASH_TOOL_NAME:
         console.print(
             f"[red]The model asked for an unknown tool:[/red] {safe_markup(call.name)}"
@@ -249,7 +266,7 @@ def _run_tool_call(call: ToolCall) -> ToolResult:
         show_bash_result(result)
         return ToolResult(call.tool_call_id, format_bash_output(result), is_error=True)
 
-    if not approve_command(command):
+    if not approve_command(command, auto):
         console.print("[yellow]✗ Command not run.[/yellow]")
         return ToolResult(call.tool_call_id, format_declined(), is_error=True)
 
@@ -298,8 +315,9 @@ def run_conversation_turn(
 ) -> None:
     """Send a message and run the tool calls the model makes, until it's done.
 
-    Each command needs the user's approval, unless it's allowed. The results, also
-    of declined commands, are sent back right away so the model can continue.
+    Each command needs the user's approval, unless it's allowed or auto mode is
+    on. The results, also of declined commands, are sent back right away so the
+    model can continue.
     """
     prompt: str | None = user_input
     tool_results: list[ToolResult] | None = None
@@ -326,7 +344,9 @@ def run_conversation_turn(
             console.print("[red]Can't send the command results: no conversation.[/red]")
             return
 
-        tool_results = [run_tool_call(call) for call in result.tool_calls]
+        tool_results = [
+            run_tool_call(call, auto=state.auto_approve) for call in result.tool_calls
+        ]
         prompt = None
 
 
@@ -354,6 +374,10 @@ def status_parts(state: SlashState) -> list[tuple[str, str]]:
     if state.max_output_tokens is not None:
         parts.append(("", "  "))
         parts.append(("tokens", f" max-tokens {state.max_output_tokens} "))
+    # Also always shown, so it's clear commands run without asking
+    if state.auto_approve:
+        parts.append(("", "  "))
+        parts.append(("auto", " auto "))
     return parts
 
 

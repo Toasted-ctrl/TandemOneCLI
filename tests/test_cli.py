@@ -117,7 +117,7 @@ def test_greets_user_and_lists_providers_only(monkeypatch, console, fake_api):
         assert model not in output
     assert (
         "Commands: /provider <name>, /model <name>, /new, /clear, /help, /web, "
-        "/max-tokens <tokens>, /set-default. "
+        "/auto, /max-tokens <tokens>, /set-default. "
         "Type /help for details."
     ) in output
 
@@ -290,6 +290,17 @@ def test_status_line_shows_max_tokens_only_while_set(monkeypatch, console, fake_
     assert "max-tokens" not in before
     assert "max-tokens 512" in limited
     assert "max-tokens" not in reset
+
+
+def test_status_line_shows_auto_badge_only_while_auto_mode_is_on(
+    monkeypatch, console, fake_api
+):
+    _, fake_prompt = run(monkeypatch, console, ["/auto", "/auto", "exit"])
+
+    before, enabled, disabled = fake_prompt.prompts
+    assert " auto " not in before
+    assert " auto " in enabled
+    assert " auto " not in disabled
 
 
 def test_max_output_tokens_is_sent_with_input(monkeypatch, console, fake_api):
@@ -1121,6 +1132,100 @@ def test_rule_that_cant_be_saved_still_runs_the_command(
 
     assert "Couldn't save the rule: can't save permissions.json" in output
     fake_bash.assert_called_once_with("make test", cli.ROOT)
+
+
+# --- Auto mode ---------------------------------------------------------------
+
+
+def test_auto_mode_runs_commands_without_asking(
+    monkeypatch, console, fake_api, confirm, fake_bash
+):
+    fake_api["stream_response"].side_effect = [
+        asks_for(bash_call("make test", "a")),
+        asks_for(bash_call("rm build.log", "b")),
+        StreamResult("thread-1"),
+    ]
+
+    output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
+
+    confirm.assert_not_called()
+    assert [c.args[0] for c in fake_bash.call_args_list] == [
+        "make test",
+        "rm build.log",
+    ]
+    assert "Running command in auto mode:\nmake test" in output
+    assert [r.is_error for r in results_sent(fake_api)[2]] == [False]
+
+
+def test_auto_mode_does_not_save_rules(
+    monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
+):
+    fake_api["stream_response"].side_effect = [
+        asks_for(bash_call("uv run pytest -q")),
+        StreamResult("thread-1"),
+    ]
+
+    run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
+
+    assert load_permissions(permissions_file).projects == {}
+
+
+def test_allowed_commands_are_still_marked_as_allowed_in_auto_mode(
+    monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
+):
+    save_permissions(Permissions(), permissions_file)
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+
+    output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
+
+    assert "Running allowed command:\nls -la" in output
+    assert "auto mode:" not in output
+
+
+def test_turning_auto_mode_off_asks_again(
+    monkeypatch, console, fake_api, confirm, fake_bash
+):
+    fake_api["stream_response"].side_effect = [
+        asks_for(bash_call("make test")),
+        StreamResult("thread-1"),
+        asks_for(bash_call("make test")),
+        StreamResult("thread-1"),
+    ]
+
+    run(
+        monkeypatch,
+        console,
+        [*SELECT_MODEL, "/auto", "go", "/auto", "again", "exit"],
+    )
+
+    # Run once in auto mode, then declined at the prompt (the default "n")
+    confirm.assert_called_once()
+    fake_bash.assert_called_once_with("make test", cli.ROOT)
+
+
+def test_auto_mode_runs_commands_with_broken_permissions_file(
+    monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
+):
+    permissions_file.write_text("{broken")
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+
+    output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
+
+    confirm.assert_not_called()
+    fake_bash.assert_called_once_with("ls -la", cli.ROOT)
+    assert "Running command in auto mode:" in output
+
+
+def test_auto_mode_still_refuses_when_sandbox_is_unavailable(
+    monkeypatch, console, fake_api, confirm, fake_bash
+):
+    fake_api["sandbox_problem"].return_value = "bwrap isn't installed"
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+
+    run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
+
+    fake_bash.assert_not_called()
+    assert results_sent(fake_api)[1][0].is_error is True
 
 
 # --- Colours -----------------------------------------------------------------
