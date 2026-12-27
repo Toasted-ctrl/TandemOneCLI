@@ -479,6 +479,12 @@ def test_max_tokens_sets_max_output_tokens(handler):
     assert "1024" in response.message
 
 
+def test_max_tokens_accepts_the_lowest_limit(handler):
+    handler.handle("/max-tokens 16")
+
+    assert handler.state.max_output_tokens == 16
+
+
 def test_max_tokens_without_number_resets_max_output_tokens(handler):
     handler.handle("/max-tokens 1024")
 
@@ -488,7 +494,7 @@ def test_max_tokens_without_number_resets_max_output_tokens(handler):
     assert "reset" in response.message
 
 
-@pytest.mark.parametrize("arg", ["abc", "0", "-5", "1.5", "[bold]x"])
+@pytest.mark.parametrize("arg", ["abc", "0", "-5", "15", "1.5", "[bold]x"])
 def test_max_tokens_rejects_invalid_numbers(handler, arg):
     handler.handle("/max-tokens 1024")
 

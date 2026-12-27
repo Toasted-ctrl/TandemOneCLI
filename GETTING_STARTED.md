@@ -206,7 +206,7 @@ The defaults are applied once the available models are loaded. If your default m
 isn't available any more, no provider or model is selected and the CLI says so; web
 search is still applied.
 
-`/max-tokens` isn't saved, because a limit that suits one model can be more than
+The lowest limit for `/max-tokens` is 16. It isn't saved, because a limit that suits one model can be more than
 another supports. Set it again in each session where you need it.
 
 ## Troubleshooting

@@ -11,6 +11,9 @@ from tandemonecli.text import safe_markup
 COMMAND_STYLE = "bold cyan"
 ARGUMENT_STYLE = "bold magenta"
 
+# The lowest limit SynapseAPI accepts
+MIN_OUTPUT_TOKENS = 16
+
 
 def command_markup(usage: str) -> str:
     """Show a command's usage, such as ``/model <name>``, in colour.
@@ -315,9 +318,9 @@ class SlashHandler:
             tokens = int(arg)
         except ValueError:
             tokens = 0
-        if tokens < 1:
+        if tokens < MIN_OUTPUT_TOKENS:
             return CommandResponse(
-                f"[red]Error: '{safe_markup(arg)}' is not a whole number of at least 1.[/red]",
+                f"[red]Error: '{safe_markup(arg)}' is not a whole number of at least {MIN_OUTPUT_TOKENS}.[/red]",
                 message_type="error",
             )
 
