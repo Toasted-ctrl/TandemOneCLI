@@ -330,10 +330,12 @@ def test_format_declined_says_command_was_not_run():
 def test_tool_spec_takes_a_required_command():
     spec = bash.BASH_TOOL_SPEC
 
+    assert spec["type"] == "function"
+
     assert spec["name"] == bash.BASH_TOOL_NAME == "bash"
-    assert spec["input_schema"]["type"] == "object"
-    assert spec["input_schema"]["properties"]["command"]["type"] == "string"
-    assert spec["input_schema"]["required"] == ["command"]
+    assert spec["parameters"]["type"] == "object"
+    assert spec["parameters"]["properties"]["command"]["type"] == "string"
+    assert spec["parameters"]["required"] == ["command"]
 
 
 def test_tool_spec_states_the_timeout():

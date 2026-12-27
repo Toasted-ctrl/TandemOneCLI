@@ -1,8 +1,12 @@
-"""Client for the SynapseAPI streaming inference endpoint."""
+"""Client for SynapseAPI's Open Responses endpoint.
+
+See https://www.openresponses.org/specification. Item and tool types that start with
+``synapse:`` are SynapseAPI's own additions to that standard.
+"""
 
 import json
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -17,12 +21,13 @@ from tandemonecli.stream.markdown import MarkdownPrinter
 from tandemonecli.text import safe_markup
 from tandemonecli.tools.bash import BASH_TOOL_SPEC
 
-STREAM_PATH = "/api/v1/inference/conversation/stream"
+RESPONSES_PATH = "/api/v1/responses"
 STATUS_MESSAGE = "[bold green]Thinking..."
 # How often the spinner moves, as in Rich's own status spinner
 _SPINNER_REFRESHES_PER_SECOND = 12.5
-CLIENT_TOOLS = [BASH_TOOL_SPEC]
-CLIENT_TOOL_NAMES = frozenset(spec["name"] for spec in CLIENT_TOOLS)
+WEB_SEARCH_TOOL = {"type": "synapse:web_search"}
+# Item type of the tools SynapseAPI runs itself, such as web search
+SERVER_TOOL_CALL_TYPE = "synapse:tool_call"
 
 # No automatic highlighting: it colours whatever looks like a number or path,
 # such as "/model" in a hint, so only the styles set in markup are used
@@ -80,7 +85,7 @@ def parse_event(payload: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
 
-    if not isinstance(event, dict) or not isinstance(event.get("data"), dict):
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
         return None
     return event
 
@@ -93,26 +98,28 @@ def iter_events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
             yield event
 
 
-def _data_str(event: dict[str, Any], event_type: str, key: str) -> str | None:
-    """Return ``event["data"][key]`` if the event has the given type and it's a str."""
-    if event.get("type") != event_type:
-        return None
-    value = event["data"].get(key)
+def _get(data: Any, *keys: str) -> Any:
+    """Return the value at a path of keys in nested dicts, or None if it's missing."""
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _get_str(data: Any, *keys: str) -> str | None:
+    """Return the value at a path of keys if it's a str, or None otherwise."""
+    value = _get(data, *keys)
     return value if isinstance(value, str) else None
 
 
-def extract_content(payload: str) -> str | None:
-    """Return the message text from an event payload, or None if there is none."""
-    event = parse_event(payload)
-    return _data_str(event, "message", "content") if event else None
-
-
-def iter_content(lines: Iterable[str]) -> Iterator[str]:
-    """Yield the message text chunks from a stream of SSE lines."""
-    for event in iter_events(lines):
-        content = _data_str(event, "message", "content")
-        if content:
-            yield content
+def _parse_arguments(arguments: Any) -> dict[str, Any]:
+    """Parse the arguments of a tool call, which are sent as a JSON object in a str."""
+    try:
+        args: Any = json.loads(arguments)
+    except TypeError, ValueError:
+        return {}
+    return args if isinstance(args, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -126,36 +133,29 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ToolResult:
-    """The result of a tool call, sent back to continue the model's run."""
+    """The result of a tool call, sent back so the model can continue.
+
+    Open Responses has no flag for errors, so ``content`` must say it if the tool
+    failed or the user declined to run it.
+    """
 
     tool_call_id: str
     content: str
-    # True if the tool failed or the user declined to run it
-    is_error: bool = False
 
 
-def extract_tool_calls(event: dict[str, Any]) -> list[ToolCall]:
-    """Return the tool calls of a ``tool_request`` event, skipping invalid ones."""
-    if event.get("type") != "tool_request":
-        return []
-    calls = event["data"].get("tool_calls")
-    if not isinstance(calls, list):
-        return []
-
-    tool_calls: list[ToolCall] = []
-    for call in calls:
-        if not isinstance(call, dict):
-            continue
-        tool_call_id, name, args = (
-            call.get("tool_call_id"),
-            call.get("name"),
-            call.get("args"),
-        )
-        if isinstance(tool_call_id, str) and isinstance(name, str):
-            tool_calls.append(
-                ToolCall(tool_call_id, name, args if isinstance(args, dict) else {})
-            )
-    return tool_calls
+def extract_tool_call(event: dict[str, Any]) -> ToolCall | None:
+    """Return the client tool call that an event completes, or None if there is none."""
+    if (
+        event.get("type") != "response.output_item.done"
+        or _get(event, "item", "type") != "function_call"
+    ):
+        return None
+    call_id = _get_str(event, "item", "call_id")
+    name = _get_str(event, "item", "name")
+    if call_id is None or name is None:
+        return None
+    # Also returned if the arguments are invalid, as every call needs a result
+    return ToolCall(call_id, name, _parse_arguments(_get(event, "item", "arguments")))
 
 
 @dataclass(frozen=True)
@@ -177,10 +177,8 @@ def _shorten(text: str) -> str:
     return line
 
 
-def _summarize_args(args: Any) -> str:
+def _summarize_args(args: dict[str, Any]) -> str:
     """Return the most telling part of a tool's input, such as its URL or query."""
-    if not isinstance(args, dict):
-        return ""
     for key in ("query", "url", "urls"):
         value = args.get(key)
         if isinstance(value, str):
@@ -190,68 +188,35 @@ def _summarize_args(args: Any) -> str:
     return _shorten(json.dumps(args, ensure_ascii=False)) if args else ""
 
 
-def _update_messages(event: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Yield the messages in an ``update`` event, from every agent step in it.
+def extract_server_tool(event: dict[str, Any]) -> ServerToolActivity | None:
+    """Return the server-side tool that an event starts or ends, or None.
 
-    The data of an update maps each step that finished (such as ``model`` or
-    ``tools``) to its output; the messages in it are serialized LangChain messages.
+    Server-side tools, such as web search, run inside SynapseAPI. Their item is added
+    with the full input when the tool starts, and is done once it has the output.
     """
-    if event.get("type") != "update":
-        return
-    for step_output in event["data"].values():
-        if not isinstance(step_output, dict):
-            continue
-        messages = step_output.get("messages")
-        if isinstance(messages, list):
-            yield from (m for m in messages if isinstance(m, dict))
-
-
-def extract_server_tools(
-    event: dict[str, Any], client_tool_names: Iterable[str] = ()
-) -> list[ServerToolActivity]:
-    """Return the server-side tool calls and results in an ``update`` event.
-
-    Server-side tools, such as web search, run inside SynapseAPI, so the CLI
-    doesn't get a ``tool_request`` for them. A finished model step lists the tool
-    calls the model made (with their full input); a finished tool step has their
-    results, with a status of "success" or "error". Calls of client tools are
-    skipped, as the CLI shows those itself.
-    """
-    skipped = set(client_tool_names)
-    activity: list[ServerToolActivity] = []
-    for message in _update_messages(event):
-        message_type = message.get("type")
-        if message_type == "ai" and isinstance(message.get("tool_calls"), list):
-            for call in message["tool_calls"]:
-                if not isinstance(call, dict):
-                    continue
-                name = call.get("name")
-                if isinstance(name, str) and name not in skipped:
-                    activity.append(
-                        ServerToolActivity(
-                            name, "started", _summarize_args(call.get("args"))
-                        )
-                    )
-        elif message_type == "tool":
-            name = message.get("name")
-            if not isinstance(name, str) or name in skipped:
-                continue
-            if message.get("status") == "error":
-                content = message.get("content")
-                reason = _shorten(content) if isinstance(content, str) else ""
-                activity.append(ServerToolActivity(name, "error", reason))
-            else:
-                activity.append(ServerToolActivity(name, "success"))
-    return activity
+    item = event.get("item")
+    name = _get_str(item, "name")
+    if _get(item, "type") != SERVER_TOOL_CALL_TYPE or name is None:
+        return None
+    if event["type"] == "response.output_item.added":
+        args = _parse_arguments(_get(item, "arguments"))
+        return ServerToolActivity(name, "started", _summarize_args(args))
+    if event["type"] == "response.output_item.done":
+        if _get(item, "is_error") is True:
+            reason = _shorten(_get_str(item, "output") or "")
+            return ServerToolActivity(name, "error", reason)
+        return ServerToolActivity(name, "success")
+    return None
 
 
 @dataclass(frozen=True)
 class StreamResult:
     """The outcome of a streamed response."""
 
-    # ID to send with the next message to continue the conversation,
-    # or None if the next message should start a new conversation
-    thread_id: str | None
+    # ID of the response to continue from with the next message, or None if the next
+    # message should start a new conversation. Every reply has its own ID; after a
+    # failed one, it's still the ID of the reply before it.
+    response_id: str | None
     # The full text of the model's reply, as received (control chars not stripped)
     text: str = ""
     # True if the request failed or the stream reported an error, so the text
@@ -261,22 +226,42 @@ class StreamResult:
     tool_calls: tuple[ToolCall, ...] = ()
 
 
-def _is_invalid_thread(error: requests.HTTPError) -> bool:
-    """Return True if SynapseAPI rejected the request because of an unknown thread."""
-    response = error.response
-    if response is None or response.status_code != 404:
-        return False
+def _error_body(error: requests.HTTPError) -> dict[str, Any]:
+    """Return the error SynapseAPI sent with a rejected request, or {} if none."""
+    if error.response is None:
+        return {}
     try:
-        return response.json().get("detail") == "Invalid thread_id"
-    except ValueError, AttributeError:
-        return False
+        body = _get(error.response.json(), "error")
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
-def _is_waiting_for_tool_results(error: requests.HTTPError) -> bool:
-    """Return True if SynapseAPI rejected a message because the model is still
-    waiting for tool results."""
-    response = error.response
-    return response is not None and response.status_code == 409
+def _build_input(
+    prompt: str | None, tool_results: Sequence[ToolResult]
+) -> list[dict[str, Any]]:
+    """Return the input items: the tool results first, as they answer the last reply."""
+    items: list[dict[str, Any]] = [
+        {
+            "type": "function_call_output",
+            "call_id": result.tool_call_id,
+            "output": result.content,
+        }
+        for result in tool_results
+    ]
+    if prompt is not None:
+        items.append({"type": "message", "role": "user", "content": prompt})
+    return items
+
+
+def _cut_off_message(event: dict[str, Any]) -> str:
+    """Explain why a reply is incomplete, from its ``response.incomplete`` event."""
+    reason = _get(event, "response", "incomplete_details", "reason")
+    if reason == "max_output_tokens":
+        return "The reply was cut off, because it reached the maximum number of tokens."
+    if reason == "content_filter":
+        return "The reply was cut off by the provider's content filter."
+    return "The reply was cut off."
 
 
 def _thinking() -> Live:
@@ -295,8 +280,8 @@ def stream_response(
     provider: str,
     model_name: str,
     web_search: bool = False,
-    thread_id: str | None = None,
-    tool_results: Sequence[ToolResult] | None = None,
+    previous_response_id: str | None = None,
+    tool_results: Sequence[ToolResult] = (),
     max_output_tokens: int | None = None,
     footer: RenderableType | None = None,
 ) -> StreamResult:
@@ -304,12 +289,14 @@ def stream_response(
 
     Args:
         api_key: API key for authentication
-        prompt: The user's input prompt, or None when sending tool results
+        prompt: The user's input prompt, or None when only sending tool results
         provider: The model provider (e.g., "openai")
         model_name: The model name (e.g., "gpt-4")
-        thread_id: ID of the conversation to continue, or None to start a new one
-        tool_results: Results of the tool calls the model is waiting on, sent
-            instead of a prompt to continue its run (requires thread_id)
+        web_search: Whether the model may search the web
+        previous_response_id: ID of the response to continue from, or None to start
+            a new conversation
+        tool_results: Results of the tool calls in the previous response. It can't
+            be continued without the results of all its calls.
         max_output_tokens: Most tokens the model may generate, or None for the
             model's default
         footer: Lines kept at the bottom of the terminal while the reply is
@@ -317,7 +304,7 @@ def stream_response(
             and model
 
     Returns:
-        The thread ID for the next message (None to start a new conversation),
+        The response ID for the next message (None to start a new conversation),
         the full text of the reply and the tool calls the model is waiting on.
     """
     headers = {
@@ -326,24 +313,21 @@ def stream_response(
         "Accept": "text/event-stream",
     }
 
+    # The instructions and tools only apply to one response, so they're always sent
+    tools: list[dict[str, Any]] = [BASH_TOOL_SPEC]
+    if web_search:
+        tools.append(WEB_SEARCH_TOOL)
     payload: dict[str, Any] = {
-        "model": {
-            "provider": provider,
-            "name": model_name,
-        },
-        "system_prompt": SYSTEM_PROMPT,
-        # Sent with every request, also with tool results, so the model keeps them
-        "client_tools": CLIENT_TOOLS,
-        "tools": {"web_search": web_search},
+        "model": f"{provider}/{model_name}",
+        "instructions": SYSTEM_PROMPT,
+        "input": _build_input(prompt, tool_results),
+        "tools": tools,
+        "stream": True,
     }
-    if tool_results is not None:
-        payload["tool_results"] = [asdict(result) for result in tool_results]
-    else:
-        payload["prompt"] = prompt
-    if thread_id:
-        payload["thread_id"] = thread_id
+    if previous_response_id:
+        payload["previous_response_id"] = previous_response_id
     if max_output_tokens is not None:
-        payload["model"]["parameters"] = {"max_output_tokens": max_output_tokens}
+        payload["max_output_tokens"] = max_output_tokens
 
     # Show a spinner until the first chunk of text arrives
     pinned = PinnedFooter(console, footer)
@@ -353,6 +337,9 @@ def stream_response(
     printer = MarkdownPrinter(console, reserved_lines=pinned.lines)
     chunks: list[str] = []
     tool_calls: list[ToolCall] = []
+    # Only replaced once the reply has ended well, so a failed one can be retried
+    response_id = previous_response_id
+    ended = False
     failed = False
 
     def end_output() -> None:
@@ -362,72 +349,102 @@ def stream_response(
 
     try:
         with requests.post(
-            f"{tocli_settings.SYNAPSE_API_URL}{STREAM_PATH}",
+            f"{tocli_settings.SYNAPSE_API_URL}{RESPONSES_PATH}",
             headers=headers,
             json=payload,
             stream=True,
             timeout=600,
         ) as response:
+            if response.status_code >= 400:
+                # Read the error now, as it can't be read once the connection closes
+                _ = response.content
             response.raise_for_status()
             # SSE is always UTF-8, but requests defaults text/* to ISO-8859-1
             response.encoding = "utf-8"
-            # The API sends the thread ID in a header and in the first event
-            thread_id = response.headers.get("X-Thread-ID") or thread_id
 
             lines = (
                 line if isinstance(line, str) else line.decode("utf-8")
                 for line in response.iter_lines(decode_unicode=True)
             )
             for event in iter_events(lines):
-                if new_thread_id := _data_str(event, "thread", "thread_id"):
-                    thread_id = new_thread_id
+                event_type = event["type"]
 
-                elif event.get("type") == "tool_request":
-                    tool_calls += extract_tool_calls(event)
+                if event_type == "response.output_text.delta":
+                    if content := _get_str(event, "delta"):
+                        chunks.append(content)
+                        # The spinner and the reply can't be shown live at once
+                        status.stop()
+                        pinned.refresh()
+                        printer.reserved_lines = pinned.lines
+                        printer.add(content)
 
-                elif server_tools := extract_server_tools(
-                    event, client_tool_names=CLIENT_TOOL_NAMES
-                ):
+                elif tool_call := extract_tool_call(event):
+                    tool_calls.append(tool_call)
+
+                elif activity := extract_server_tool(event):
                     # Print below what's shown of the reply so far
                     status.stop()
                     printer.pause()
-                    for activity in server_tools:
-                        show_server_tool(activity)
+                    show_server_tool(activity)
                     # Keep the spinner going while the tools run or the model reads
                     # their results
                     status.start()
 
-                elif detail := _data_str(event, "error", "detail"):
-                    failed = True
-                    end_output()
-                    console.print(
-                        f"[red]Error from SynapseAPI:[/red] {safe_markup(detail)}"
-                    )
+                elif (
+                    event_type == "response.output_item.added"
+                    and _get(event, "item", "type") == "message"
+                    and chunks
+                ):
+                    # A new message, so not on the same line as the one before
+                    printer.pause()
+                    chunks.append("\n\n")
 
-                elif content := _data_str(event, "message", "content"):
-                    chunks.append(content)
-                    # The spinner and the reply can't be shown live at once
-                    status.stop()
-                    pinned.refresh()
-                    printer.reserved_lines = pinned.lines
-                    printer.add(content)
+                elif event_type in ("response.completed", "response.incomplete"):
+                    ended = True
+                    response_id = _get_str(event, "response", "id") or response_id
+                    if event_type == "response.incomplete":
+                        # SynapseAPI drops the calls of a reply that was cut off, as
+                        # they may be cut off too, so they must not be run
+                        tool_calls.clear()
+                        end_output()
+                        console.print(f"[yellow]{_cut_off_message(event)}[/yellow]")
+
+                elif event_type in ("error", "response.failed"):
+                    # A failed response sends both, with the same message
+                    if not failed:
+                        failed = True
+                        detail = (
+                            _get_str(event, "error", "message")
+                            or _get_str(event, "response", "error", "message")
+                            or "The reply failed"
+                        )
+                        end_output()
+                        console.print(
+                            f"[red]Error from SynapseAPI:[/red] {safe_markup(detail)}"
+                        )
 
             end_output()
+            if not ended and not failed:
+                failed = True
+                console.print(
+                    "[red]The connection closed before the reply ended.[/red]"
+                )
 
     except requests.HTTPError as e:
         failed = True
         end_output()
-        if thread_id and _is_invalid_thread(e):
+        error = _error_body(e)
+        if previous_response_id and error.get("code") == "previous_response_not_found":
+            response_id = None
             console.print(
                 "[red]This conversation could not be found.[/red] "
                 "Your next message will start a new conversation."
             )
-            return StreamResult(thread_id=None, text="".join(chunks), failed=True)
-        if _is_waiting_for_tool_results(e):
-            console.print(
-                "[red]The model is still waiting for the result of a command.[/red] "
-                "Use /new to start a new conversation."
-            )
+        elif message := _get_str(error, "message"):
+            console.print(f"[red]Error from SynapseAPI:[/red] {safe_markup(message)}")
+            if previous_response_id and error.get("param") == "input":
+                # Such as a missing command result, which trying again won't solve
+                console.print("Use /new to start a new conversation.")
         else:
             console.print(f"[red]Error streaming response: {safe_markup(str(e))}[/red]")
 
@@ -443,8 +460,9 @@ def stream_response(
         pinned.unpin()
 
     return StreamResult(
-        thread_id=thread_id,
+        response_id=response_id,
         text="".join(chunks),
         failed=failed,
-        tool_calls=tuple(tool_calls),
+        # The calls of a failed reply can't be answered
+        tool_calls=() if failed else tuple(tool_calls),
     )

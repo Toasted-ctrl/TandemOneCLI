@@ -61,24 +61,28 @@ header with every request. It currently uses these endpoints:
 | -------------------------------------------- | ---------------------------------------- |
 | `GET /api/v1/user/me`                        | Fetch the authenticated user's profile   |
 | `GET /api/v1/providers/models`               | List available models per provider       |
-| `POST /api/v1/inference/conversation/stream` | Send a message or command results, and stream the reply |
+| `POST /api/v1/responses`                     | Send a message or command results, and stream the reply |
 
 The CLI only shows models of type `chat_completion`.
 
-Replies are streamed as server-sent events. The first event of each reply contains the
-conversation's `thread_id`, which the CLI sends with your next message to continue the
-conversation.
+The last one follows the [Open Responses](https://www.openresponses.org/specification)
+standard. Your SynapseAPI server must have it, so it needs version 0.9.0 or later.
 
-Every request includes a `bash` tool in `client_tools`. This is a tool that the CLI runs
-itself, not SynapseAPI. When the model calls it, SynapseAPI pauses the model and ends the
-stream with a `tool_request` event that lists the calls. The CLI runs them and sends the
-results back as `tool_results` (instead of a `prompt`) on the same thread, so the model
-continues where it stopped.
+Replies are streamed as server-sent events. Each reply is a response with its own ID,
+which the CLI sends as `previous_response_id` with your next message to continue the
+conversation. If a reply fails, the conversation continues from the last one that
+didn't.
 
-Tools that SynapseAPI runs itself, such as web search (enabled with `/web`), don't pause
-the model, so there's no `tool_request` for them. Instead SynapseAPI sends `tool_start`
-and `tool_end` events, which the CLI shows between the reply's text, for example
-`⟳ web search: <query>`, so you can see what the model is looking up.
+Every request includes a `bash` tool of type `function`. This is a tool that the CLI runs
+itself, not SynapseAPI. When the model calls it, SynapseAPI ends the response with a
+`function_call` item for each call. The CLI runs them and sends the results back as
+`function_call_output` items, so the model continues where it stopped. If they can't be
+sent, for example because the connection failed, they go with your next message.
+
+Tools that SynapseAPI runs itself, such as web search (enabled with `/web`), don't end
+the response. SynapseAPI sends their calls as `synapse:tool_call` items, which the CLI
+shows between the reply's text, for example `⟳ web search: <query>`, so you can see what
+the model is looking up.
 
 ## Running commands
 

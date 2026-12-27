@@ -14,6 +14,7 @@ from tandemonecli.slash.handler import (
     model_list,
 )
 from tandemonecli.startup.models import AvailableModels
+from tandemonecli.stream.client import ToolResult
 
 
 def plain(markup: str) -> str:
@@ -284,17 +285,19 @@ def test_context_prefix_with_provider_and_model(handler):
 # --- /new --------------------------------------------------------------------
 
 
-def test_starts_without_thread(handler):
-    assert handler.state.thread_id is None
+def test_starts_without_response(handler):
+    assert handler.state.response_id is None
 
 
-def test_new_resets_thread(handler):
-    handler.state.thread_id = "thread-1"
+def test_new_forgets_response_and_unsent_results(handler):
+    handler.state.response_id = "resp_1"
+    handler.state.unsent_results = [ToolResult("call-1", "out")]
 
     response = handler.handle("/new")
 
     assert response == CommandResponse("Started a new conversation.")
-    assert handler.state.thread_id is None
+    assert handler.state.response_id is None
+    assert handler.state.unsent_results == []
 
 
 def test_new_keeps_selection(handler):
@@ -307,23 +310,23 @@ def test_new_keeps_selection(handler):
     assert handler.state.selected_model == "gpt-a"
 
 
-def test_clear_keeps_thread(handler):
-    handler.state.thread_id = "thread-1"
+def test_clear_keeps_response(handler):
+    handler.state.response_id = "resp_1"
 
     handler.handle("/clear")
 
-    assert handler.state.thread_id == "thread-1"
+    assert handler.state.response_id == "resp_1"
 
 
-def test_switching_model_keeps_thread(handler):
+def test_switching_model_keeps_response(handler):
     handler.handle("/provider openai")
     handler.handle("/model gpt-a")
-    handler.state.thread_id = "thread-1"
+    handler.state.response_id = "resp_1"
 
     handler.handle("/provider anthropic")
     handler.handle("/model claude-a")
 
-    assert handler.state.thread_id == "thread-1"
+    assert handler.state.response_id == "resp_1"
 
 
 # --- Providers overview and bullet lists -------------------------------------
@@ -408,7 +411,7 @@ def test_every_listed_command_is_handled(handler):
 def test_help_does_not_change_state(handler):
     handler.handle("/provider openai")
     handler.handle("/model gpt-a")
-    handler.state.thread_id = "thread-1"
+    handler.state.response_id = "resp_1"
     before = SlashState(**vars(handler.state))
 
     handler.handle("/help")

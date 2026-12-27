@@ -249,7 +249,6 @@ def _run_tool_call(call: ToolCall, auto: bool) -> ToolResult:
         return ToolResult(
             call.tool_call_id,
             f"Unknown tool '{call.name}'. The only tool is '{BASH_TOOL_NAME}'.",
-            is_error=True,
         )
 
     command = call.args.get("command")
@@ -257,25 +256,23 @@ def _run_tool_call(call: ToolCall, auto: bool) -> ToolResult:
         return ToolResult(
             call.tool_call_id,
             "The bash tool needs a non-empty 'command' string.",
-            is_error=True,
         )
 
     # Don't ask for approval of a command that can't run anyway
     if problem := sandbox_problem(ROOT):
         result = refused(problem)
         show_bash_result(result)
-        return ToolResult(call.tool_call_id, format_bash_output(result), is_error=True)
+        return ToolResult(call.tool_call_id, format_bash_output(result))
 
     if not approve_command(command, auto):
         console.print("[yellow]✗ Command not run.[/yellow]")
-        return ToolResult(call.tool_call_id, format_declined(), is_error=True)
+        return ToolResult(call.tool_call_id, format_declined())
 
     bash_result = run_bash(command, ROOT)
     show_bash_result(bash_result)
     return ToolResult(
         call.tool_call_id,
         format_bash_output(bash_result),
-        is_error=bash_result.error is not None,
     )
 
 
@@ -320,7 +317,8 @@ def run_conversation_turn(
     model can continue.
     """
     prompt: str | None = user_input
-    tool_results: list[ToolResult] | None = None
+    # Results that couldn't be sent earlier, which the model still waits for
+    tool_results = state.unsent_results
 
     while True:
         result = stream_response(
@@ -328,19 +326,28 @@ def run_conversation_turn(
             prompt=prompt,
             provider=provider,
             model_name=model_name,
-            thread_id=state.thread_id,
+            previous_response_id=state.response_id,
             tool_results=tool_results,
             web_search=state.web,
             max_output_tokens=state.max_output_tokens,
             footer=input_placeholder(state),
         )
-        state.thread_id = result.thread_id
+        state.response_id = result.response_id
 
-        # Don't act on a reply that was cut short by an error
-        if result.failed or not result.tool_calls:
+        if result.failed:
+            # Without a response to continue from, there's no call they belong to
+            state.unsent_results = tool_results if result.response_id else []
+            if state.unsent_results:
+                console.print(
+                    "[dim]The command results will be sent again with your next "
+                    "message.[/dim]"
+                )
             return
-        if result.thread_id is None:
-            # Can't happen with SynapseAPI, which always sends a thread ID
+        state.unsent_results = []
+        if not result.tool_calls:
+            return
+        if result.response_id is None:
+            # Can't happen with SynapseAPI, which always sends a response ID
             console.print("[red]Can't send the command results: no conversation.[/red]")
             return
 

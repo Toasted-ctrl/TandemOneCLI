@@ -5,6 +5,7 @@ from typing import Iterable, Mapping, Optional
 
 from tandemonecli.config.defaults import Defaults, DefaultsError, save_defaults
 from tandemonecli.startup.models import AvailableModels
+from tandemonecli.stream.client import ToolResult
 from tandemonecli.text import safe_markup
 
 # How commands are shown in help and hints: the command itself, and what you fill in
@@ -107,7 +108,11 @@ class SlashState:
 
     selected_provider: Optional[str] = None
     selected_model: Optional[str] = None
-    thread_id: Optional[str] = None
+    # The model's last reply, which the next message continues from
+    response_id: Optional[str] = None
+    # Results of that reply's commands that couldn't be sent yet; it can only be
+    # continued with them, so they go with the next message
+    unsent_results: list[ToolResult] = field(default_factory=list)
     # Whether the model may search the web; shown under the input when on
     web: bool = False
     # Most tokens the model may generate per reply; None leaves it to the model
@@ -275,7 +280,8 @@ class SlashHandler:
 
     def _handle_new(self) -> CommandResponse:
         """Handle /new command."""
-        self.state.thread_id = None
+        self.state.response_id = None
+        self.state.unsent_results = []
         return CommandResponse("Started a new conversation.")
 
     def _handle_clear(self) -> CommandResponse:

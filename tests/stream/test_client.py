@@ -1,4 +1,6 @@
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,37 +14,72 @@ from tandemonecli.stream.client import (
     ServerToolActivity,
     ToolCall,
     ToolResult,
-    _is_invalid_thread,
-    extract_content,
-    extract_server_tools,
-    extract_tool_calls,
-    iter_content,
+    extract_server_tool,
+    extract_tool_call,
     iter_events,
     iter_sse_data,
     parse_event,
     stream_response,
 )
 
-METADATA = {
-    "ls_provider": "openai",
-    "ls_model_name": "kimi-k3",
-    "ls_temperature": None,
-    "lc_versions": {"langchain-core": "1.7.0"},
-}
+RESPONSE_A = "resp_aaaa"
+RESPONSE_B = "resp_bbbb"
 
 
-def message_event(content: str) -> str:
-    """Build an SSE line in the format SynapseAPI sends."""
-    payload = {"type": "message", "data": {"content": content, "metadata": METADATA}}
-    return f"data: {json.dumps(payload)}"
+def sse(type_: str, **fields) -> list[str]:
+    """The SSE lines of one event, in the format SynapseAPI sends."""
+    payload = {"type": type_, "sequence_number": 0, **fields}
+    return [f"event: {type_}", f"data: {json.dumps(payload)}", ""]
 
 
-def sse_lines(*contents: str) -> list[str]:
-    """Build SSE lines for several message events, separated by blank lines."""
-    lines: list[str] = []
-    for content in contents:
-        lines += [message_event(content), ""]
+def text_events(*deltas: str) -> list[str]:
+    """The events of a message that is still being written."""
+    item = {"id": "msg_1", "type": "message", "role": "assistant", "content": []}
+    lines = sse("response.output_item.added", output_index=0, item=item)
+    for delta in deltas:
+        lines += sse("response.output_text.delta", item_id="msg_1", delta=delta)
     return lines
+
+
+def completed(response_id: str = RESPONSE_A) -> list[str]:
+    return sse(
+        "response.completed", response={"id": response_id, "status": "completed"}
+    )
+
+
+def incomplete(reason: str | None = "max_output_tokens") -> list[str]:
+    return sse(
+        "response.incomplete",
+        response={
+            "id": RESPONSE_A,
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+        },
+    )
+
+
+def reply(*deltas: str) -> list[str]:
+    """A whole reply with only text."""
+    return [
+        *sse("response.created", response={"id": RESPONSE_A}),
+        *text_events(*deltas),
+        *completed(),
+    ]
+
+
+def error_events(message: str) -> list[str]:
+    """A failed run: SynapseAPI sends the error twice."""
+    return [
+        *sse("error", error={"type": "server_error", "message": message}),
+        *sse(
+            "response.failed",
+            response={
+                "id": RESPONSE_B,
+                "status": "failed",
+                "error": {"code": "server_error", "message": message},
+            },
+        ),
+    ]
 
 
 # --- iter_sse_data -----------------------------------------------------------
@@ -78,54 +115,6 @@ def test_sse_skips_extra_blank_lines():
     assert list(iter_sse_data(["", "", "data: x", "", ""])) == ["x"]
 
 
-# --- extract_content ---------------------------------------------------------
-
-
-def test_extracts_content_from_message_event():
-    payload = message_event(" you").removeprefix("data: ")
-
-    assert extract_content(payload) == " you"
-
-
-def test_extracts_content_with_escaped_characters():
-    payload = json.dumps(
-        {"type": "message", "data": {"content": 'say "hi"\ncafé \\o/'}}
-    )
-
-    assert extract_content(payload) == 'say "hi"\ncafé \\o/'
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "not json",
-        "[DONE]",
-        '"just a string"',
-        '{"type": "metadata", "data": {"content": "x"}}',
-        '{"type": "message"}',
-        '{"type": "message", "data": "oops"}',
-        '{"type": "message", "data": {"content": 42}}',
-    ],
-)
-def test_returns_none_for_non_message_payloads(payload):
-    assert extract_content(payload) is None
-
-
-# --- iter_content ------------------------------------------------------------
-
-
-def test_iter_content_yields_text_chunks_in_order():
-    lines = sse_lines(" you", " with", " today", "?")
-
-    assert "".join(iter_content(lines)) == " you with today?"
-
-
-def test_iter_content_skips_empty_and_invalid_events():
-    lines = [*sse_lines("a", ""), "data: garbage", "", *sse_lines("b")]
-
-    assert list(iter_content(lines)) == ["a", "b"]
-
-
 # --- stream_response ---------------------------------------------------------
 
 
@@ -145,13 +134,11 @@ def fake_post(
     monkeypatch,
     lines: list[str],
     status_code: int = 200,
-    headers: dict[str, str] | None = None,
     error_body: dict | None = None,
 ) -> MagicMock:
     response = MagicMock()
     response.__enter__.return_value = response
     response.status_code = status_code
-    response.headers = headers or {}
     response.iter_lines.return_value = iter(lines)
     response.json.return_value = error_body or {}
     if status_code >= 400:
@@ -164,7 +151,7 @@ def fake_post(
 
 
 def test_stream_response_prints_content(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Hello", " there", "!"))
+    fake_post(monkeypatch, reply("Hello", " there", "!"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -172,7 +159,7 @@ def test_stream_response_prints_content(monkeypatch, console):
 
 
 def test_stream_response_does_not_interpret_markup(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("use [bold]this[/bold]"))
+    fake_post(monkeypatch, reply("use [bold]this[/bold]"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -180,23 +167,23 @@ def test_stream_response_does_not_interpret_markup(monkeypatch, console):
 
 
 def test_stream_response_sends_expected_request(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
 
     stream_response("secret-key", "hello", "openai", "kimi-k3")
 
     post.assert_called_once_with(
-        "https://synapse.test/api/v1/inference/conversation/stream",
+        "https://synapse.test/api/v1/responses",
         headers={
             "X-API-Key": "secret-key",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
         },
         json={
-            "model": {"provider": "openai", "name": "kimi-k3"},
-            "system_prompt": client.SYSTEM_PROMPT,
-            "client_tools": [client.BASH_TOOL_SPEC],
-            "tools": {"web_search": False},
-            "prompt": "hello",
+            "model": "openai/kimi-k3",
+            "instructions": client.SYSTEM_PROMPT,
+            "input": [{"type": "message", "role": "user", "content": "hello"}],
+            "tools": [client.BASH_TOOL_SPEC],
+            "stream": True,
         },
         stream=True,
         timeout=600,
@@ -204,19 +191,26 @@ def test_stream_response_sends_expected_request(monkeypatch, console):
 
 
 def test_stream_response_sends_max_output_tokens(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
 
     stream_response("key", "hi", "openai", "kimi-k3", max_output_tokens=256)
 
-    assert post.call_args.kwargs["json"]["model"] == {
-        "provider": "openai",
-        "name": "kimi-k3",
-        "parameters": {"max_output_tokens": 256},
-    }
+    assert post.call_args.kwargs["json"]["max_output_tokens"] == 256
+
+
+def test_web_search_is_sent_as_a_tool(monkeypatch, console):
+    post = fake_post(monkeypatch, completed())
+
+    stream_response("key", "hi", "openai", "kimi-k3", web_search=True)
+
+    assert sent_payload(post)["tools"] == [
+        client.BASH_TOOL_SPEC,
+        {"type": "synapse:web_search"},
+    ]
 
 
 def test_stream_response_decodes_as_utf8(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -293,7 +287,7 @@ def spinner(monkeypatch, console) -> SpinnerSpy:
 
 
 def test_spinner_starts_before_request(monkeypatch, console, spinner):
-    post = fake_post(monkeypatch, sse_lines("Hi"))
+    post = fake_post(monkeypatch, reply("Hi"))
     post.side_effect = lambda *a, **kw: (
         spinner.events.append("request"),
         post.return_value,
@@ -333,7 +327,7 @@ def footers(monkeypatch) -> list[FakeFooter]:
 
 
 def test_footer_is_pinned_while_the_reply_streams(monkeypatch, console, footers):
-    fake_post(monkeypatch, sse_lines("Hi"))
+    fake_post(monkeypatch, reply("Hi"))
     footer = Text("openai / gpt-a")
 
     stream_response("key", "hi", "openai", "kimi-k3", footer=footer)
@@ -344,7 +338,7 @@ def test_footer_is_pinned_while_the_reply_streams(monkeypatch, console, footers)
 
 
 def test_printer_leaves_room_for_the_pinned_footer(monkeypatch, console, footers):
-    fake_post(monkeypatch, sse_lines("Hi"))
+    fake_post(monkeypatch, reply("Hi"))
     printers = []
     original = client.MarkdownPrinter
     monkeypatch.setattr(
@@ -359,7 +353,7 @@ def test_printer_leaves_room_for_the_pinned_footer(monkeypatch, console, footers
 
 
 def test_footer_is_checked_for_resizes_as_text_arrives(monkeypatch, console, footers):
-    fake_post(monkeypatch, sse_lines("Hi", " there"))
+    fake_post(monkeypatch, reply("Hi", " there"))
 
     stream_response("key", "hi", "openai", "kimi-k3", footer=Text("x"))
 
@@ -394,7 +388,7 @@ def test_footer_is_unpinned_after_an_error_from_the_server(
 
 
 def test_spinner_stops_before_first_text(monkeypatch, console, spinner):
-    fake_post(monkeypatch, sse_lines("Hello", " there"))
+    fake_post(monkeypatch, reply("Hello", " there"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -403,7 +397,7 @@ def test_spinner_stops_before_first_text(monkeypatch, console, spinner):
 
 
 def test_spinner_stops_when_stream_has_no_text(monkeypatch, console, spinner):
-    fake_post(monkeypatch, [])
+    fake_post(monkeypatch, completed())
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -423,10 +417,10 @@ def test_spinner_stops_before_error_message(monkeypatch, console, spinner):
 
 def test_error_mid_stream_starts_on_new_line(monkeypatch, console, spinner):
     def broken_stream():
-        yield from sse_lines("partial")
+        yield from text_events("partial")
         raise requests.ConnectionError("dropped")
 
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
     post.return_value.iter_lines.return_value = broken_stream()
 
     stream_response("key", "hi", "openai", "kimi-k3")
@@ -436,10 +430,10 @@ def test_error_mid_stream_starts_on_new_line(monkeypatch, console, spinner):
 
 def test_spinner_stops_on_ctrl_c(monkeypatch, console, spinner):
     def interrupted_stream():
-        yield from sse_lines("partial")
+        yield from text_events("partial")
         raise KeyboardInterrupt
 
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
     post.return_value.iter_lines.return_value = interrupted_stream()
 
     with pytest.raises(KeyboardInterrupt):
@@ -460,134 +454,208 @@ def test_spinner_stops_on_ctrl_c_before_first_text(monkeypatch, console, spinner
     assert spinner.events == ["start", "stop"]
 
 
-# --- Threads -----------------------------------------------------------------
-
-THREAD_A = "11111111-1111-4111-8111-111111111111"
-THREAD_B = "22222222-2222-4222-8222-222222222222"
-
-
-def thread_event(thread_id: str) -> list[str]:
-    payload = {"type": "thread", "data": {"thread_id": thread_id}}
-    return [f"data: {json.dumps(payload)}", ""]
-
-
-def error_event(detail: str) -> list[str]:
-    payload = {"type": "error", "data": {"detail": detail}}
-    return [f"data: {json.dumps(payload)}", ""]
+# --- Continuing conversations ------------------------------------------------
 
 
 def sent_payload(post: MagicMock) -> dict:
     return post.call_args.kwargs["json"]
 
 
-def test_new_conversation_does_not_send_thread_id(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+def continue_from_a() -> client.StreamResult:
+    return stream_response(
+        "key", "hi", "openai", "kimi-k3", previous_response_id=RESPONSE_A
+    )
+
+
+def test_new_conversation_does_not_send_previous_response(monkeypatch, console):
+    post = fake_post(monkeypatch, completed())
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
-    assert "thread_id" not in sent_payload(post)
+    assert "previous_response_id" not in sent_payload(post)
 
 
-def test_existing_conversation_sends_thread_id(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+def test_existing_conversation_sends_previous_response(monkeypatch, console):
+    post = fake_post(monkeypatch, completed(RESPONSE_B))
 
-    stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
+    result = continue_from_a()
 
-    assert sent_payload(post)["thread_id"] == THREAD_A
-
-
-def test_returns_thread_id_from_thread_event(monkeypatch, console):
-    fake_post(monkeypatch, [*thread_event(THREAD_A), *sse_lines("Hi")])
-
-    assert stream_response("key", "hi", "openai", "kimi-k3").thread_id == THREAD_A
-    assert output(console) == "Hi\n"
+    assert sent_payload(post)["previous_response_id"] == RESPONSE_A
+    assert result.response_id == RESPONSE_B
 
 
-def test_returns_thread_id_from_header(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Hi"), headers={"X-Thread-ID": THREAD_A})
+@pytest.mark.parametrize("status_code", [404, 500])
+def test_http_error_keeps_previous_response(monkeypatch, console, status_code):
+    fake_post(monkeypatch, [], status_code=status_code)
 
-    assert stream_response("key", "hi", "openai", "kimi-k3").thread_id == THREAD_A
-
-
-def test_thread_event_takes_precedence_over_header(monkeypatch, console):
-    fake_post(monkeypatch, thread_event(THREAD_B), headers={"X-Thread-ID": THREAD_A})
-
-    assert stream_response("key", "hi", "openai", "kimi-k3").thread_id == THREAD_B
+    assert continue_from_a().response_id == RESPONSE_A
 
 
-def test_returns_given_thread_id_when_server_sends_none(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Hi"))
-
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
-
-    assert result.thread_id == THREAD_A
-
-
-def test_returns_none_for_new_conversation_without_thread(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Hi"))
-
-    assert stream_response("key", "hi", "openai", "kimi-k3").thread_id is None
-
-
-def test_keeps_thread_id_on_connection_error(monkeypatch, console):
+def test_connection_error_keeps_previous_response(monkeypatch, console):
     monkeypatch.setattr(
         client.requests,
         "post",
         MagicMock(side_effect=requests.ConnectionError("unreachable")),
     )
 
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
-
-    assert result.thread_id == THREAD_A
+    assert continue_from_a().response_id == RESPONSE_A
 
 
-def test_keeps_thread_id_on_other_http_errors(monkeypatch, console):
-    fake_post(monkeypatch, [], status_code=500)
+def test_failed_reply_keeps_previous_response(monkeypatch, console):
+    fake_post(
+        monkeypatch,
+        [
+            *sse("response.created", response={"id": RESPONSE_B}),
+            *text_events("partial"),
+            *error_events("failed"),
+        ],
+    )
 
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
-
-    assert result.thread_id == THREAD_A
+    assert continue_from_a().response_id == RESPONSE_A
 
 
-def test_invalid_thread_starts_new_conversation(monkeypatch, console):
+def test_reply_without_an_end_is_a_failure(monkeypatch, console):
+    fake_post(
+        monkeypatch,
+        [
+            *sse("response.created", response={"id": RESPONSE_B}),
+            *text_events("partial"),
+            *function_call_events("call-1", '{"command": "ls"}'),
+        ],
+    )
+
+    result = continue_from_a()
+
+    assert result.failed is True
+    assert result.response_id == RESPONSE_A
+    assert result.tool_calls == ()
+    assert "partial\nThe connection closed before the reply ended." in output(console)
+
+
+NOT_FOUND = {
+    "error": {
+        "type": "invalid_request",
+        "code": "previous_response_not_found",
+        "message": "Previous response with id 'resp_aaaa' not found",
+        "param": "previous_response_id",
+    }
+}
+
+
+def test_unknown_response_starts_new_conversation(monkeypatch, console):
+    fake_post(monkeypatch, [], status_code=400, error_body=NOT_FOUND)
+
+    result = continue_from_a()
+
+    text = " ".join(console.export_text().split())
+    assert result.response_id is None
+    assert result.failed is True
+    assert "could not be found" in text
+    assert "next message will start a new conversation" in text
+
+
+# --- Rejected requests -------------------------------------------------------
+
+
+def test_message_of_a_rejected_request_is_shown(monkeypatch, console):
+    body = {"error": {"type": "invalid_request", "message": "Invalid [b]key[/b]"}}
+    fake_post(monkeypatch, [], status_code=401, error_body=body)
+
+    stream_response("key", "hi", "openai", "kimi-k3")
+
+    assert output(console) == "Error from SynapseAPI: Invalid [b]key[/b]\n"
+
+
+def test_error_is_read_before_the_connection_closes(monkeypatch, console):
+    # A real server, because a fake response can still be read once it's closed
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps(NOT_FOUND).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setattr(client.tocli_settings, "SYNAPSE_API_URL", url)
+        result = continue_from_a()
+        thread.join(timeout=5)
+
+    assert result.response_id is None
+    assert "could not be found" in output(console)
+
+
+def test_rejected_input_suggests_a_new_conversation(monkeypatch, console):
+    message = "No tool output found for call_id(s): call-1"
     fake_post(
         monkeypatch,
         [],
-        status_code=404,
-        error_body={"detail": "Invalid thread_id"},
+        status_code=400,
+        error_body={"error": {"message": message, "param": "input"}},
     )
 
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
+    result = continue_from_a()
 
-    output = " ".join(console.export_text().split())
-    assert result.thread_id is None
-    assert "could not be found" in output
-    assert "next message will start a new conversation" in output
-
-
-def test_other_404_keeps_thread_id(monkeypatch, console):
-    fake_post(monkeypatch, [], status_code=404, error_body={"detail": "Not Found"})
-
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
-
-    assert result.thread_id == THREAD_A
-    assert "Error streaming response: 404 Error" in console.export_text()
+    assert result.response_id == RESPONSE_A
+    assert output(console) == (
+        f"Error from SynapseAPI: {message}\nUse /new to start a new conversation.\n"
+    )
 
 
-def test_404_with_non_json_body_keeps_thread_id(monkeypatch, console):
+@pytest.mark.parametrize(
+    "body", [["x"], {"detail": "Not Found"}, {"error": "x"}, ValueError("not json")]
+)
+def test_error_in_another_format_shows_the_status(monkeypatch, console, body):
     post = fake_post(monkeypatch, [], status_code=404)
-    post.return_value.json.side_effect = ValueError("not json")
+    post.return_value.json.side_effect = [body]
 
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
+    stream_response("key", "hi", "openai", "kimi-k3")
 
-    assert result.thread_id == THREAD_A
+    assert output(console) == "Error streaming response: 404 Error\n"
+
+
+# --- Replies that are cut off ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("max_output_tokens", "maximum number of tokens"),
+        ("content_filter", "content filter"),
+        (None, "The reply was cut off."),
+    ],
+)
+def test_cut_off_reply_is_explained(monkeypatch, console, reason, expected):
+    fake_post(
+        monkeypatch,
+        [
+            *text_events("partial"),
+            *function_call_events("call-1", '{"command": "rm -rf bu'),
+            *incomplete(reason),
+        ],
+    )
+
+    result = stream_response("key", "hi", "openai", "kimi-k3")
+
+    assert expected in " ".join(output(console).split())
+    # The conversation goes on from it, but its commands may be cut off as well
+    assert result.failed is False
+    assert result.response_id == RESPONSE_A
+    assert result.tool_calls == ()
 
 
 # --- Error events ------------------------------------------------------------
 
 
 def test_error_event_is_printed(monkeypatch, console):
-    fake_post(monkeypatch, error_event("Unable to connect to Provider"))
+    fake_post(monkeypatch, error_events("Unable to connect to Provider"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -597,7 +665,7 @@ def test_error_event_is_printed(monkeypatch, console):
 def test_error_event_after_text_starts_on_new_line(monkeypatch, console):
     fake_post(
         monkeypatch,
-        [*sse_lines("partial"), *error_event("Agent run failed unexpectedly")],
+        [*text_events("partial"), *error_events("Agent run failed unexpectedly")],
     )
 
     stream_response("key", "hi", "openai", "kimi-k3")
@@ -608,46 +676,39 @@ def test_error_event_after_text_starts_on_new_line(monkeypatch, console):
 
 
 def test_error_event_detail_is_not_interpreted_as_markup(monkeypatch, console):
-    fake_post(monkeypatch, error_event("bad [bold]input[/bold]"))
+    fake_post(monkeypatch, error_events("bad [bold]input[/bold]"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
     assert "bad [bold]input[/bold]" in console.export_text()
 
 
-def test_error_event_keeps_thread_id(monkeypatch, console):
-    fake_post(monkeypatch, [*thread_event(THREAD_A), *error_event("failed")])
+def test_failed_response_without_error_event_is_printed(monkeypatch, console):
+    response = {"id": RESPONSE_A, "error": {"code": "x", "message": "it broke"}}
+    fake_post(monkeypatch, sse("response.failed", response=response))
 
-    assert stream_response("key", "hi", "openai", "kimi-k3").thread_id == THREAD_A
+    assert stream_response("key", "hi", "openai", "kimi-k3").failed is True
+    assert output(console) == "Error from SynapseAPI: it broke\n"
 
 
 # --- parse_event and iter_events ---------------------------------------------
 
 
 def test_parse_event_returns_event_dict():
-    event = parse_event('{"type": "thread", "data": {"thread_id": "t"}}')
-
-    assert event == {"type": "thread", "data": {"thread_id": "t"}}
+    assert parse_event('{"type": "x", "delta": "t"}') == {"type": "x", "delta": "t"}
 
 
 @pytest.mark.parametrize(
-    "payload",
-    ["not json", "[DONE]", "[1, 2]", '{"type": "message"}', '{"data": "text"}'],
+    "payload", ["not json", "[DONE]", "[1, 2]", '{"type": 1}', '{"delta": "text"}']
 )
 def test_parse_event_rejects_non_events(payload):
     assert parse_event(payload) is None
 
 
 def test_iter_events_yields_events_in_order_and_skips_invalid():
-    lines = [
-        *thread_event(THREAD_A),
-        "data: garbage",
-        "",
-        *sse_lines("Hi"),
-        *error_event("oops"),
-    ]
+    lines = [*sse("a"), "data: garbage", "", *sse("b")]
 
-    assert [e["type"] for e in iter_events(lines)] == ["thread", "message", "error"]
+    assert [e["type"] for e in iter_events(lines)] == ["a", "b"]
 
 
 # --- Other event types -------------------------------------------------------
@@ -655,28 +716,30 @@ def test_iter_events_yields_events_in_order_and_skips_invalid():
 
 def other_events() -> list[str]:
     """Events the API sends that the CLI doesn't display."""
-    events = [
-        {"type": "tool_call", "data": {"name": "search", "args": "{}", "id": "1"}},
-        {"type": "tool_result", "data": {"content": "result", "name": "search"}},
-        {"type": "update", "data": {"model": {"messages": []}}},
-        {"type": "message", "data": {"content": ""}},
+    reasoning = {"id": "rs_1", "type": "reasoning", "summary": []}
+    return [
+        *sse("response.in_progress", response={"id": RESPONSE_A}),
+        *sse("response.output_item.added", item=reasoning),
+        *sse("response.reasoning_summary_text.delta", delta="hidden thoughts"),
+        *sse("response.output_item.done", item=reasoning),
+        *sse("response.output_text.delta", delta=""),
+        *sse("response.output_text.delta", delta=42),
+        *sse("response.output_text.done", text="hidden repeat"),
+        *sse("response.output_item.added", item="malformed"),
+        *sse("synapse:something_new"),
     ]
-    lines: list[str] = []
-    for event in events:
-        lines += [f"data: {json.dumps(event)}", ""]
-    return lines
 
 
-def test_non_text_events_print_nothing(monkeypatch, console):
-    fake_post(monkeypatch, [*other_events(), *sse_lines("Answer")])
+def test_other_events_print_nothing(monkeypatch, console):
+    fake_post(monkeypatch, [*other_events(), *reply("Answer")])
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
     assert output(console) == "Answer\n"
 
 
-def test_spinner_keeps_running_during_non_text_events(monkeypatch, console, spinner):
-    fake_post(monkeypatch, [*other_events(), *sse_lines("Answer")])
+def test_spinner_keeps_running_during_other_events(monkeypatch, console, spinner):
+    fake_post(monkeypatch, [*other_events(), *reply("Answer")])
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -684,21 +747,22 @@ def test_spinner_keeps_running_during_non_text_events(monkeypatch, console, spin
     assert spinner.events[:2] == ["start", "stop"]
 
 
-def test_tool_result_content_is_not_printed(monkeypatch, console):
-    fake_post(monkeypatch, other_events())
+def test_messages_of_one_reply_are_separate_paragraphs(monkeypatch, console):
+    fake_post(monkeypatch, [*text_events("One."), *text_events("Two."), *completed()])
 
-    stream_response("key", "hi", "openai", "kimi-k3")
+    result = stream_response("key", "hi", "openai", "kimi-k3")
 
-    assert "result" not in console.export_text()
+    assert output(console) == "One.\n\nTwo.\n"
+    assert result.text == "One.\n\nTwo."
 
 
 # --- Byte lines --------------------------------------------------------------
 
 
 def test_byte_lines_are_decoded_as_utf8(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+    post = fake_post(monkeypatch, completed())
     post.return_value.iter_lines.return_value = iter(
-        line.encode("utf-8") for line in sse_lines("café ☕")
+        line.encode("utf-8") for line in reply("café ☕")
     )
 
     stream_response("key", "hi", "openai", "kimi-k3")
@@ -706,53 +770,11 @@ def test_byte_lines_are_decoded_as_utf8(monkeypatch, console):
     assert output(console) == "café ☕\n"
 
 
-# --- Invalid thread detection ------------------------------------------------
-
-
-def test_invalid_thread_error_without_thread_is_reported(monkeypatch, console):
-    fake_post(
-        monkeypatch, [], status_code=404, error_body={"detail": "Invalid thread_id"}
-    )
-
-    result = stream_response("key", "hi", "openai", "kimi-k3")
-
-    output = console.export_text()
-    assert result.thread_id is None
-    assert "Error streaming response: 404 Error" in output
-    assert "could not be found" not in output
-
-
-def test_is_invalid_thread_without_response():
-    assert _is_invalid_thread(requests.HTTPError("no response")) is False
-
-
-def test_is_invalid_thread_with_non_dict_json():
-    response = MagicMock(status_code=404)
-    response.json.return_value = ["Invalid thread_id"]
-
-    assert _is_invalid_thread(requests.HTTPError(response=response)) is False
-
-
-@pytest.mark.parametrize(
-    ("status_code", "detail", "expected"),
-    [
-        (404, "Invalid thread_id", True),
-        (404, "Not Found", False),
-        (400, "Invalid thread_id", False),
-    ],
-)
-def test_is_invalid_thread(status_code, detail, expected):
-    response = MagicMock(status_code=status_code)
-    response.json.return_value = {"detail": detail}
-
-    assert _is_invalid_thread(requests.HTTPError(response=response)) is expected
-
-
 # --- Terminal escape sequences -----------------------------------------------
 
 
 def test_escape_sequences_in_content_are_stripped(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("safe\x1b[2J", "\x1b]0;pwned\x07 text"))
+    fake_post(monkeypatch, reply("safe\x1b[2J", "\x1b]0;pwned\x07 text"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -761,7 +783,7 @@ def test_escape_sequences_in_content_are_stripped(monkeypatch, console):
 
 
 def test_escape_sequences_in_error_detail_are_stripped(monkeypatch, console):
-    fake_post(monkeypatch, error_event("bad\x1b[2J"))
+    fake_post(monkeypatch, error_events("bad\x1b[2J"))
 
     stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -772,7 +794,7 @@ def test_escape_sequences_in_error_detail_are_stripped(monkeypatch, console):
 
 
 def test_returns_full_reply_text(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Listing ", "the files."))
+    fake_post(monkeypatch, reply("Listing ", "the files."))
 
     result = stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -782,13 +804,13 @@ def test_returns_full_reply_text(monkeypatch, console):
 
 def test_reply_text_keeps_control_chars(monkeypatch, console):
     # The terminal shows them stripped, but the text is returned as received
-    fake_post(monkeypatch, sse_lines("a\x1bb"))
+    fake_post(monkeypatch, reply("a\x1bb"))
 
     assert stream_response("key", "hi", "openai", "kimi-k3").text == "a\x1bb"
 
 
 def test_error_event_marks_result_failed(monkeypatch, console):
-    fake_post(monkeypatch, [*sse_lines("Partial rep"), *error_event("failed")])
+    fake_post(monkeypatch, [*text_events("Partial rep"), *error_events("failed")])
 
     result = stream_response("key", "hi", "openai", "kimi-k3")
 
@@ -815,56 +837,76 @@ def test_connection_error_marks_result_failed(monkeypatch, console):
 # --- Client tools ------------------------------------------------------------
 
 
-def tool_request_event(*calls: dict) -> list[str]:
-    payload = {"type": "tool_request", "data": {"tool_calls": list(calls)}}
-    return [f"data: {json.dumps(payload)}", ""]
+def function_call(call_id: str, arguments: str) -> dict:
+    return {
+        "id": f"fc_{call_id}",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": call_id,
+        "name": "bash",
+        "arguments": arguments,
+    }
 
 
-LS_CALL = {"tool_call_id": "call-1", "name": "bash", "args": {"command": "ls"}}
+def function_call_events(call_id: str, arguments: str) -> list[str]:
+    return [
+        *sse("response.output_item.added", item=function_call(call_id, "")),
+        *sse("response.function_call_arguments.delta", delta=arguments),
+        *sse("response.function_call_arguments.done", arguments=arguments),
+        *sse("response.output_item.done", item=function_call(call_id, arguments)),
+    ]
 
 
-def test_sends_bash_tool_and_no_stop_sequence(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
-
-    stream_response("key", "hi", "openai", "kimi-k3")
-
-    payload = sent_payload(post)
-    assert payload["client_tools"] == [client.BASH_TOOL_SPEC]
-    assert client.BASH_TOOL_SPEC["name"] == "bash"
-    assert "stop_sequence" not in payload
-
-
-def test_sends_tool_results_instead_of_prompt(monkeypatch, console):
-    post = fake_post(monkeypatch, [])
+def test_sends_tool_results_without_prompt(monkeypatch, console):
+    post = fake_post(monkeypatch, completed())
 
     stream_response(
         "key",
         None,
         "openai",
         "kimi-k3",
-        thread_id=THREAD_A,
-        tool_results=[
-            ToolResult("call-1", "out"),
-            ToolResult("call-2", "declined", is_error=True),
-        ],
+        previous_response_id=RESPONSE_A,
+        tool_results=[ToolResult("call-1", "out"), ToolResult("call-2", "declined")],
     )
 
     payload = sent_payload(post)
-    assert "prompt" not in payload
-    assert payload["thread_id"] == THREAD_A
-    assert payload["tool_results"] == [
-        {"tool_call_id": "call-1", "content": "out", "is_error": False},
-        {"tool_call_id": "call-2", "content": "declined", "is_error": True},
+    assert payload["previous_response_id"] == RESPONSE_A
+    assert payload["input"] == [
+        {"type": "function_call_output", "call_id": "call-1", "output": "out"},
+        {"type": "function_call_output", "call_id": "call-2", "output": "declined"},
     ]
-    # The tools are sent again, so the model keeps them
-    assert payload["client_tools"] == [client.BASH_TOOL_SPEC]
+    # These are sent again, so the model keeps them
+    assert payload["tools"] == [client.BASH_TOOL_SPEC]
+    assert payload["instructions"] == client.SYSTEM_PROMPT
 
 
-def test_returns_tool_calls_from_tool_request_event(monkeypatch, console):
-    other = {"tool_call_id": "call-2", "name": "bash", "args": {"command": "pwd"}}
+def test_sends_tool_results_before_prompt(monkeypatch, console):
+    post = fake_post(monkeypatch, completed())
+
+    stream_response(
+        "key",
+        "go on",
+        "openai",
+        "kimi-k3",
+        previous_response_id=RESPONSE_A,
+        tool_results=[ToolResult("call-1", "out")],
+    )
+
+    assert sent_payload(post)["input"] == [
+        {"type": "function_call_output", "call_id": "call-1", "output": "out"},
+        {"type": "message", "role": "user", "content": "go on"},
+    ]
+
+
+def test_returns_tool_calls(monkeypatch, console):
     fake_post(
         monkeypatch,
-        [*sse_lines("Let me look."), *tool_request_event(LS_CALL, other)],
+        [
+            *text_events("Let me look."),
+            *function_call_events("call-1", '{"command": "ls"}'),
+            *function_call_events("call-2", '{"command": "pwd"}'),
+            *completed(),
+        ],
     )
 
     result = stream_response("key", "hi", "openai", "kimi-k3")
@@ -874,94 +916,85 @@ def test_returns_tool_calls_from_tool_request_event(monkeypatch, console):
         ToolCall("call-2", "bash", {"command": "pwd"}),
     )
     assert result.failed is False
-    assert "call-1" not in console.export_text()
+    assert output(console) == "Let me look.\n"
 
 
-def test_reply_without_tool_request_has_no_tool_calls(monkeypatch, console):
-    fake_post(monkeypatch, sse_lines("Hi"))
+def test_reply_without_function_calls_has_no_tool_calls(monkeypatch, console):
+    fake_post(monkeypatch, reply("Hi"))
 
     assert stream_response("key", "hi", "openai", "kimi-k3").tool_calls == ()
 
 
+@pytest.mark.parametrize("arguments", ["", "not json", '"ls"', "[1]", None])
+def test_tool_call_with_invalid_arguments_is_kept(arguments):
+    event = {
+        "type": "response.output_item.done",
+        "item": {**function_call("call-1", ""), "arguments": arguments},
+    }
+
+    # The model waits for the result of every call
+    assert extract_tool_call(event) == ToolCall("call-1", "bash", {})
+
+
 @pytest.mark.parametrize(
-    ("data", "expected"),
+    "event",
     [
-        ({"tool_calls": [LS_CALL]}, [ToolCall("call-1", "bash", {"command": "ls"})]),
-        ({"tool_calls": "nope"}, []),
-        ({}, []),
-        ({"tool_calls": ["nope", {"name": "bash"}, {"tool_call_id": "x"}]}, []),
-        (
-            {"tool_calls": [{"tool_call_id": "x", "name": "bash", "args": "ls"}]},
-            [ToolCall("x", "bash", {})],
-        ),
+        {"type": "response.output_item.added", "item": function_call("x", "{}")},
+        {"type": "response.output_item.done", "item": {"type": "message"}},
+        {"type": "response.output_item.done", "item": {"type": "function_call"}},
+        {"type": "response.output_item.done"},
     ],
 )
-def test_extract_tool_calls_skips_invalid_calls(data, expected):
-    assert extract_tool_calls({"type": "tool_request", "data": data}) == expected
-
-
-def test_extract_tool_calls_ignores_other_events():
-    event = {"type": "message", "data": {"tool_calls": [LS_CALL]}}
-
-    assert extract_tool_calls(event) == []
-
-
-def test_waiting_for_tool_results_is_explained(monkeypatch, console):
-    fake_post(
-        monkeypatch,
-        [],
-        status_code=409,
-        error_body={"detail": {"message": "waiting", "pending_tool_calls": []}},
-    )
-
-    result = stream_response("key", "hi", "openai", "kimi-k3", thread_id=THREAD_A)
-
-    output = console.export_text()
-    assert result.failed is True
-    assert result.thread_id == THREAD_A
-    assert "still waiting for the result of a command" in output
-    assert "/new" in output
+def test_other_events_have_no_tool_call(event):
+    assert extract_tool_call(event) is None
 
 
 # --- Server-side tools -------------------------------------------------------
-# Shaped like SynapseAPI's "update" events: each finished agent step with its
-# messages, serialized with LangChain's model_dump()
 
 
-def ai_message(*tool_calls: dict) -> dict:
-    return {"type": "ai", "content": "", "tool_calls": list(tool_calls)}
-
-
-def tool_call(name: str, args: dict, call_id: str = "call_1") -> dict:
-    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
-
-
-def tool_message(name: str, content: str = "ok", status: str = "success") -> dict:
+def server_tool(
+    name: str,
+    args: dict | None = None,
+    output: str | None = None,
+    is_error: bool = False,
+) -> dict:
     return {
-        "type": "tool",
+        "id": "tc_1",
+        "type": "synapse:tool_call",
+        "call_id": "call_1",
         "name": name,
-        "content": content,
-        "tool_call_id": "call_1",
-        "status": status,
+        "arguments": json.dumps(args or {}),
+        "output": output,
+        "is_error": is_error,
     }
 
 
-def update_event(step: str, *messages: dict) -> list[str]:
-    payload = {"type": "update", "data": {step: {"messages": list(messages)}}}
-    return [f"data: {json.dumps(payload)}", ""]
+def added(item: dict) -> dict:
+    return {"type": "response.output_item.added", "item": item}
 
 
-SCRAPE_CALL = tool_call("firecrawl_scrape", {"url": "https://docs.example.com"})
+def done(item: dict) -> dict:
+    return {"type": "response.output_item.done", "item": item}
+
+
+SCRAPE_ARGS = {"url": "https://docs.example.com"}
 
 
 def test_shows_server_tool_call_and_result(monkeypatch, console):
     fake_post(
         monkeypatch,
         [
-            *sse_lines("Let me look that up."),
-            *update_event("model", ai_message(SCRAPE_CALL)),
-            *update_event("tools", tool_message("firecrawl_scrape")),
-            *sse_lines("Found it."),
+            *text_events("Let me look that up."),
+            *sse(
+                "response.output_item.added",
+                item=(server_tool("firecrawl_scrape", SCRAPE_ARGS)),
+            ),
+            *sse(
+                "response.output_item.done",
+                item=(server_tool("firecrawl_scrape", SCRAPE_ARGS, "page")),
+            ),
+            *text_events("Found it."),
+            *completed(),
         ],
     )
 
@@ -969,24 +1002,17 @@ def test_shows_server_tool_call_and_result(monkeypatch, console):
 
     text = output(console)
     started = "⟳ firecrawl scrape https://docs.example.com"
-    assert started in text
-    assert "✓ firecrawl scrape" in text
     assert text.index("Let me look that up.") < text.index(started)
     assert text.index(started) < text.index("✓ firecrawl scrape")
     assert text.index("✓ firecrawl scrape") < text.index("Found it.")
+    assert "page" not in text
 
 
 def test_shows_failed_server_tool_with_reason(monkeypatch, console):
+    reason = "Tool 'firecrawl_scrape' failed with error: timeout\ntraceback"
+    item = server_tool("firecrawl_scrape", output=reason, is_error=True)
     fake_post(
-        monkeypatch,
-        update_event(
-            "tools",
-            tool_message(
-                "firecrawl_scrape",
-                "Tool 'firecrawl_scrape' failed with error: timeout\ntraceback",
-                status="error",
-            ),
-        ),
+        monkeypatch, [*sse("response.output_item.done", item=(item)), *completed()]
     )
 
     stream_response("key", "hi", "openai", "kimi-k3", web_search=True)
@@ -997,29 +1023,10 @@ def test_shows_failed_server_tool_with_reason(monkeypatch, console):
     assert "traceback" not in text
 
 
-def test_client_tool_calls_are_not_shown_as_server_tools(monkeypatch, console):
-    fake_post(
-        monkeypatch,
-        [
-            *update_event("model", ai_message(tool_call("bash", {"command": "ls"}))),
-            *update_event("tools", tool_message("bash")),
-        ],
-    )
-
-    stream_response("key", "hi", "openai", "kimi-k3")
-
-    text = output(console)
-    assert "⟳" not in text
-    assert "✓" not in text
-
-
 def test_server_tool_names_and_details_escape_markup(monkeypatch, console):
+    item = server_tool("web_[bold]search", {"query": "[red]x[/red]"})
     fake_post(
-        monkeypatch,
-        update_event(
-            "model",
-            ai_message(tool_call("web_[bold]search", {"query": "[red]x[/red]"})),
-        ),
+        monkeypatch, [*sse("response.output_item.added", item=(item)), *completed()]
     )
 
     stream_response("key", "hi", "openai", "kimi-k3")
@@ -1031,84 +1038,37 @@ def test_server_tool_names_and_details_escape_markup(monkeypatch, console):
     ("event", "expected"),
     [
         (
-            {
-                "type": "update",
-                "data": {"model": {"messages": [ai_message(SCRAPE_CALL)]}},
-            },
-            [
-                ServerToolActivity(
-                    "firecrawl_scrape", "started", "https://docs.example.com"
-                )
-            ],
+            added(server_tool("scrape", SCRAPE_ARGS)),
+            ServerToolActivity("scrape", "started", "https://docs.example.com"),
         ),
         (
-            {
-                "type": "update",
-                "data": {"tools": {"messages": [tool_message("firecrawl_map")]}},
-            },
-            [ServerToolActivity("firecrawl_map", "success")],
-        ),
-        # Several calls in one step
-        (
-            {
-                "type": "update",
-                "data": {
-                    "model": {
-                        "messages": [
-                            ai_message(
-                                tool_call("search", {"query": "a"}),
-                                tool_call("crawl", {"urls": ["x", "y"]}),
-                            )
-                        ]
-                    }
-                },
-            },
-            [
-                ServerToolActivity("search", "started", "a"),
-                ServerToolActivity("crawl", "started", "x, y"),
-            ],
+            added(server_tool("crawl", {"urls": ["x", "y"]})),
+            ServerToolActivity("crawl", "started", "x, y"),
         ),
         # Other inputs are shown as JSON
         (
-            {
-                "type": "update",
-                "data": {"m": {"messages": [ai_message(tool_call("t", {"n": 1}))]}},
-            },
-            [ServerToolActivity("t", "started", '{"n": 1}')],
+            added(server_tool("t", {"n": 1})),
+            ServerToolActivity("t", "started", '{"n": 1}'),
         ),
-        # Client tools, replies without tool calls and malformed data are skipped
-        (
-            {
-                "type": "update",
-                "data": {
-                    "model": {"messages": [ai_message(tool_call("bash", {}))]},
-                    "tools": {"messages": [tool_message("bash")]},
-                },
-            },
-            [],
-        ),
-        ({"type": "update", "data": {"model": {"messages": [ai_message()]}}}, []),
-        ({"type": "update", "data": {"model": None}}, []),
-        ({"type": "update", "data": {"model": {"messages": "x"}}}, []),
-        (
-            {"type": "update", "data": {"m": {"messages": [{"type": "tool"}]}}},
-            [],
-        ),
-        ({"type": "message", "data": {"model": {"messages": []}}}, []),
+        (added(server_tool("t")), ServerToolActivity("t", "started")),
+        (done(server_tool("t", output="ok")), ServerToolActivity("t", "success")),
+        (done(server_tool("t", is_error=True)), ServerToolActivity("t", "error")),
+        # The CLI shows its own tools itself
+        (added(function_call("call-1", "{}")), None),
+        (added({"type": "synapse:tool_call"}), None),
+        ({"type": "response.created"}, None),
+        ({"type": "other", "item": server_tool("t")}, None),
     ],
 )
-def test_extract_server_tools(event, expected):
-    assert extract_server_tools(event, client_tool_names={"bash"}) == expected
+def test_extract_server_tool(event, expected):
+    assert extract_server_tool(event) == expected
 
 
 def test_long_tool_input_is_shortened():
     url = "https://example.com/" + "a" * 200
-    event = {
-        "type": "update",
-        "data": {"model": {"messages": [ai_message(tool_call("t", {"url": url}))]}},
-    }
 
-    (activity,) = extract_server_tools(event)
+    activity = extract_server_tool(added(server_tool("t", {"url": url})))
 
+    assert activity is not None
     assert len(activity.detail) == client.MAX_DETAIL_LENGTH
     assert activity.detail.endswith("…")

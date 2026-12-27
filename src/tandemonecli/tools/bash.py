@@ -1,8 +1,8 @@
 """The ``bash`` tool: runs commands the model asks for on the user's machine.
 
-The CLI sends ``BASH_TOOL_SPEC`` to SynapseAPI as a client tool. When the model calls
-it, the API pauses the run and returns the call. The CLI asks the user for
-permission, runs the command and sends the result back in a ``<bash_output>`` block.
+The CLI sends ``BASH_TOOL_SPEC`` to SynapseAPI as a function tool. When the model calls
+it, the API ends the response with the call. The CLI asks the user for permission, runs
+the command and sends the result back in a ``<bash_output>`` block.
 
 Fallback for models without native tool calling (not used by the CLI at the moment):
 the model writes a command in plain text instead,
@@ -55,8 +55,9 @@ DEFAULT_TIMEOUT = 120
 MAX_OUTPUT_CHARS = 20_000
 
 BASH_TOOL_NAME = "bash"
-# The client tool sent to SynapseAPI, so the model can call it natively
+# The function tool sent to SynapseAPI, so the model can call it natively
 BASH_TOOL_SPEC: dict[str, Any] = {
+    "type": "function",
     "name": BASH_TOOL_NAME,
     "description": (
         "Runs a shell command with bash in the project directory on the user's "
@@ -66,7 +67,7 @@ BASH_TOOL_SPEC: dict[str, Any] = {
         "read input and are "
         f"stopped after {DEFAULT_TIMEOUT} seconds; very long output is truncated."
     ),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The command to run."}

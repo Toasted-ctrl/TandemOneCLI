@@ -320,8 +320,8 @@ def test_input_is_streamed_to_selected_model(monkeypatch, console, fake_api):
         prompt="hello there",
         provider="openai",
         model_name="gpt-a",
-        thread_id=None,
-        tool_results=None,
+        previous_response_id=None,
+        tool_results=[],
         web_search=False,
         max_output_tokens=None,
         footer=ANY,
@@ -369,54 +369,54 @@ def test_input_with_provider_only_asks_for_model(monkeypatch, console, fake_api)
     fake_api["stream_response"].assert_not_called()
 
 
-# --- Conversation threads ----------------------------------------------------
+# --- Continuing conversations ------------------------------------------------
 
 
 def stream_calls(fake_api) -> list:
     return fake_api["stream_response"].call_args_list
 
 
-def test_thread_id_is_reused_for_next_message(monkeypatch, console, fake_api):
-    fake_api["stream_response"].return_value = StreamResult("thread-1")
+def test_next_message_continues_from_the_reply(monkeypatch, console, fake_api):
+    fake_api["stream_response"].return_value = StreamResult("resp_1")
 
     run(monkeypatch, console, [*SELECT_MODEL, "first", "second", "exit"])
 
     first, second = stream_calls(fake_api)
-    assert first.kwargs["thread_id"] is None
-    assert second.kwargs["thread_id"] == "thread-1"
+    assert first.kwargs["previous_response_id"] is None
+    assert second.kwargs["previous_response_id"] == "resp_1"
 
 
-def test_latest_thread_id_is_used(monkeypatch, console, fake_api):
+def test_latest_response_id_is_used(monkeypatch, console, fake_api):
     fake_api["stream_response"].side_effect = [
-        StreamResult("thread-1"),
-        StreamResult("thread-2"),
-        StreamResult("thread-2"),
+        StreamResult("resp_1"),
+        StreamResult("resp_2"),
+        StreamResult("resp_2"),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "one", "two", "three", "exit"])
 
-    assert [c.kwargs["thread_id"] for c in stream_calls(fake_api)] == [
+    assert [c.kwargs["previous_response_id"] for c in stream_calls(fake_api)] == [
         None,
-        "thread-1",
-        "thread-2",
+        "resp_1",
+        "resp_2",
     ]
 
 
 def test_new_command_starts_new_conversation(monkeypatch, console, fake_api):
-    fake_api["stream_response"].return_value = StreamResult("thread-1")
+    fake_api["stream_response"].return_value = StreamResult("resp_1")
 
     output, _ = run(
         monkeypatch, console, [*SELECT_MODEL, "first", "/new", "second", "exit"]
     )
 
     first, second = stream_calls(fake_api)
-    assert first.kwargs["thread_id"] is None
-    assert second.kwargs["thread_id"] is None
+    assert first.kwargs["previous_response_id"] is None
+    assert second.kwargs["previous_response_id"] is None
     assert "Started a new conversation." in output
 
 
 def test_conversation_continues_after_switching_model(monkeypatch, console, fake_api):
-    fake_api["stream_response"].return_value = StreamResult("thread-1")
+    fake_api["stream_response"].return_value = StreamResult("resp_1")
 
     run(
         monkeypatch,
@@ -432,7 +432,7 @@ def test_conversation_continues_after_switching_model(monkeypatch, console, fake
     )
 
     first, second = stream_calls(fake_api)
-    assert second.kwargs["thread_id"] == "thread-1"
+    assert second.kwargs["previous_response_id"] == "resp_1"
     assert second.kwargs["model_name"] == "claude-a"
 
 
@@ -705,7 +705,7 @@ def bash_call(command: str, call_id: str = "call-1") -> ToolCall:
 
 
 def asks_for(*calls: ToolCall) -> StreamResult:
-    return StreamResult("thread-1", "I'll have a look.", tool_calls=calls)
+    return StreamResult("resp_1", "I'll have a look.", tool_calls=calls)
 
 
 ASKS_FOR_LS = asks_for(bash_call("ls -la"))
@@ -719,7 +719,7 @@ def prompts_sent(fake_api) -> list[str | None]:
     return [c.kwargs["prompt"] for c in stream_calls(fake_api)]
 
 
-def results_sent(fake_api) -> list[list[ToolResult] | None]:
+def results_sent(fake_api) -> list[list[ToolResult]]:
     return [c.kwargs["tool_results"] for c in stream_calls(fake_api)]
 
 
@@ -729,17 +729,17 @@ def test_approved_command_runs_and_result_is_sent_back(
     confirm.return_value = "y"
     fake_api["stream_response"].side_effect = [
         ASKS_FOR_LS,
-        StreamResult("thread-1", "There is an index.js file."),
+        StreamResult("resp_1", "There is an index.js file."),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "what's here?", "exit"])
 
     fake_bash.assert_called_once_with("ls -la", cli.ROOT)
     assert prompts_sent(fake_api) == ["what's here?", None]
-    assert results_sent(fake_api) == [None, [ToolResult("call-1", LS_OUTPUT)]]
-    assert [c.kwargs["thread_id"] for c in stream_calls(fake_api)] == [
+    assert results_sent(fake_api) == [[], [ToolResult("call-1", LS_OUTPUT)]]
+    assert [c.kwargs["previous_response_id"] for c in stream_calls(fake_api)] == [
         None,
-        "thread-1",
+        "resp_1",
     ]
     assert "The model wants to run this command:\nls -la" in output
     assert "index.js" in output
@@ -752,7 +752,7 @@ def test_commands_keep_running_until_model_stops_asking(
     fake_api["stream_response"].side_effect = [
         ASKS_FOR_LS,
         asks_for(bash_call("pwd", "call-2")),
-        StreamResult("thread-1", "Done."),
+        StreamResult("resp_1", "Done."),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -768,14 +768,17 @@ def test_several_calls_in_one_reply_are_answered_together(
     confirm.side_effect = ["y", "n"]
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("ls", "a"), bash_call("rm x", "b")),
-        StreamResult("thread-1", "OK."),
+        StreamResult("resp_1", "OK."),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
     fake_bash.assert_called_once_with("ls", cli.ROOT)
     sent = results_sent(fake_api)[1]
-    assert [(r.tool_call_id, r.is_error) for r in sent] == [("a", False), ("b", True)]
+    assert sent == [
+        ToolResult("a", LS_OUTPUT),
+        ToolResult("b", cli.format_declined()),
+    ]
 
 
 def test_declined_command_is_reported_right_away(
@@ -783,17 +786,15 @@ def test_declined_command_is_reported_right_away(
 ):
     fake_api["stream_response"].side_effect = [
         ASKS_FOR_LS,
-        StreamResult("thread-1", "OK, what should I do instead?"),
-        StreamResult("thread-1", "OK."),
+        StreamResult("resp_1", "OK, what should I do instead?"),
+        StreamResult("resp_1", "OK."),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "use git", "exit"])
 
     fake_bash.assert_not_called()
     assert "Command not run." in output
-    assert results_sent(fake_api)[1] == [
-        ToolResult("call-1", cli.format_declined(), is_error=True)
-    ]
+    assert results_sent(fake_api)[1] == [ToolResult("call-1", cli.format_declined())]
     # The next message is sent as it is
     assert prompts_sent(fake_api)[2] == "use git"
 
@@ -804,7 +805,7 @@ def test_command_is_refused_without_asking_when_sandbox_is_unavailable(
     fake_api["sandbox_problem"].return_value = "bwrap isn't installed"
     fake_api["stream_response"].side_effect = [
         ASKS_FOR_LS,
-        StreamResult("thread-1", "I can't run commands here."),
+        StreamResult("resp_1", "I can't run commands here."),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -816,7 +817,6 @@ def test_command_is_refused_without_asking_when_sandbox_is_unavailable(
         ToolResult(
             "call-1",
             cli.format_bash_output(cli.refused("bwrap isn't installed")),
-            is_error=True,
         )
     ]
 
@@ -826,13 +826,13 @@ def test_ctrl_c_at_confirm_declines_without_exiting(
     monkeypatch, console, fake_api, confirm, fake_bash, error
 ):
     confirm.side_effect = error
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, prompt = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
     fake_bash.assert_not_called()
     assert "Command not run." in output
-    assert results_sent(fake_api)[1][0].is_error is True
+    assert "<error>" in results_sent(fake_api)[1][0].content
     assert "Goodbye!" in output
 
 
@@ -840,7 +840,7 @@ def test_tool_calls_in_failed_reply_are_ignored(
     monkeypatch, console, fake_api, confirm, fake_bash
 ):
     fake_api["stream_response"].return_value = StreamResult(
-        "thread-1", tool_calls=(bash_call("rm -rf x"),), failed=True
+        "resp_1", tool_calls=(bash_call("rm -rf x"),), failed=True
     )
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -850,11 +850,52 @@ def test_tool_calls_in_failed_reply_are_ignored(
     assert len(stream_calls(fake_api)) == 1
 
 
+def test_unsent_results_go_with_the_next_message(
+    monkeypatch, console, fake_api, confirm, fake_bash
+):
+    confirm.return_value = "y"
+    fake_api["stream_response"].side_effect = [
+        ASKS_FOR_LS,
+        # Sending the results fails twice
+        StreamResult("resp_1", failed=True),
+        StreamResult("resp_1", failed=True),
+        StreamResult("resp_2"),
+        StreamResult("resp_3"),
+    ]
+
+    output, _ = run(
+        monkeypatch, console, [*SELECT_MODEL, "go", "retry", "again", "next", "exit"]
+    )
+
+    # The command ran only once, and its result is sent until it arrives
+    fake_bash.assert_called_once()
+    ls_result = [ToolResult("call-1", LS_OUTPUT)]
+    assert results_sent(fake_api) == [[], ls_result, ls_result, ls_result, []]
+    assert prompts_sent(fake_api) == ["go", None, "retry", "again", "next"]
+    assert "results will be sent again with your next message" in output
+
+
+def test_unsent_results_are_dropped_with_their_conversation(
+    monkeypatch, console, fake_api, confirm, fake_bash
+):
+    confirm.return_value = "y"
+    fake_api["stream_response"].side_effect = [
+        ASKS_FOR_LS,
+        StreamResult(None, failed=True),
+        StreamResult("resp_2"),
+    ]
+
+    output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "hello", "exit"])
+
+    assert results_sent(fake_api)[2] == []
+    assert "will be sent again" not in output
+
+
 def test_reply_without_tool_calls_asks_nothing(
     monkeypatch, console, fake_api, confirm, fake_bash
 ):
     fake_api["stream_response"].return_value = StreamResult(
-        "thread-1", "Write <bash>\nls\n</bash> to run ls."
+        "resp_1", "Write <bash>\nls\n</bash> to run ls."
     )
 
     run(monkeypatch, console, [*SELECT_MODEL, "hi", "exit"])
@@ -869,7 +910,7 @@ def test_unknown_tool_gets_error_result(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(ToolCall("call-1", "[b]python[/b]", {"code": "1"})),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -877,7 +918,6 @@ def test_unknown_tool_gets_error_result(
     confirm.assert_not_called()
     assert "unknown tool: [b]python[/b]" in output
     result = results_sent(fake_api)[1][0]
-    assert result.is_error is True
     assert "Unknown tool" in result.content
 
 
@@ -887,13 +927,15 @@ def test_bash_call_without_command_gets_error_result(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(ToolCall("call-1", "bash", args)),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
     confirm.assert_not_called()
-    assert results_sent(fake_api)[1][0].is_error is True
+    assert results_sent(fake_api)[1][0].content == (
+        "The bash tool needs a non-empty 'command' string."
+    )
 
 
 def test_confirm_shows_hidden_control_chars(
@@ -901,7 +943,7 @@ def test_confirm_shows_hidden_control_chars(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("echo hi\x1b[1A\x1b[2Krm -rf x")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -915,7 +957,7 @@ def test_long_command_output_is_cut_short_on_screen(
     confirm.return_value = "y"
     lines = "".join(f"line {i}\n" for i in range(30))
     fake_bash.return_value = cli.BashResult(stdout=lines, stderr="", exit_code=0)
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -931,7 +973,7 @@ def test_failed_command_shows_exit_code(
 ):
     confirm.return_value = "y"
     fake_bash.return_value = cli.BashResult(stdout="", stderr="nope\n", exit_code=2)
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -939,14 +981,14 @@ def test_failed_command_shows_exit_code(
     assert "✗ Failed with exit code 2" in output
     assert "Succeeded" not in output
     # The command ran, so its result isn't an error, even with a non-zero exit code
-    assert results_sent(fake_api)[1][0].is_error is False
+    assert "<error>" not in results_sent(fake_api)[1][0].content
 
 
 def test_successful_command_is_marked(
     monkeypatch, console, fake_api, confirm, fake_bash
 ):
     confirm.return_value = "y"
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -962,7 +1004,7 @@ def test_long_output_lines_are_cut_to_one_screen_line(
     fake_bash.return_value = cli.BashResult(
         stdout=f"{long_line}\n", stderr="", exit_code=0
     )
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -975,7 +1017,7 @@ def test_long_output_lines_are_cut_to_one_screen_line(
 def test_declined_command_is_marked_and_followed_by_blank_line(
     monkeypatch, console, fake_api, confirm, fake_bash
 ):
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -989,7 +1031,7 @@ def test_timed_out_command_is_marked(
     fake_bash.return_value = cli.BashResult(
         stdout="", stderr="", exit_code=None, error="Command timed out"
     )
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -1004,11 +1046,11 @@ def test_timed_out_command_is_an_error_result(
     fake_bash.return_value = cli.BashResult(
         stdout="", stderr="", exit_code=None, error="Command timed out"
     )
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
-    assert results_sent(fake_api)[1][0].is_error is True
+    assert "<error>" in results_sent(fake_api)[1][0].content
 
 
 # --- Allowed commands --------------------------------------------------------
@@ -1018,7 +1060,7 @@ def test_read_only_command_runs_without_asking(
     monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
 ):
     save_permissions(Permissions(), permissions_file)
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -1034,7 +1076,7 @@ def test_project_rule_runs_command_without_asking(
     cli.allow_in_project("uv run pytest", cli.ROOT)
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("uv run pytest -q")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -1050,7 +1092,7 @@ def test_always_runs_command_and_saves_rule_for_project(
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("uv run pytest -q", "a")),
         asks_for(bash_call("uv run pytest tests/x.py", "b")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -1073,7 +1115,7 @@ def test_always_is_not_offered_without_a_rule(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("ls && ./build.sh")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -1088,7 +1130,7 @@ def test_yes_runs_command_once_without_saving(
     confirm.return_value = "y"
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("make test")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -1102,7 +1144,7 @@ def test_broken_permissions_file_asks_for_every_command(
 ):
     permissions_file.write_text("{broken")
     confirm.return_value = "y"
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
 
@@ -1125,7 +1167,7 @@ def test_rule_that_cant_be_saved_still_runs_the_command(
     monkeypatch.setattr(cli, "allow_in_project", fail)
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("make test")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "go", "exit"])
@@ -1143,7 +1185,7 @@ def test_auto_mode_runs_commands_without_asking(
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("make test", "a")),
         asks_for(bash_call("rm build.log", "b")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
@@ -1154,7 +1196,7 @@ def test_auto_mode_runs_commands_without_asking(
         "rm build.log",
     ]
     assert "Running command in auto mode:\nmake test" in output
-    assert [r.is_error for r in results_sent(fake_api)[2]] == [False]
+    assert ["<error>" in r.content for r in results_sent(fake_api)[2]] == [False]
 
 
 def test_auto_mode_does_not_save_rules(
@@ -1162,7 +1204,7 @@ def test_auto_mode_does_not_save_rules(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("uv run pytest -q")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
@@ -1174,7 +1216,7 @@ def test_allowed_commands_are_still_marked_as_allowed_in_auto_mode(
     monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
 ):
     save_permissions(Permissions(), permissions_file)
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
 
@@ -1187,9 +1229,9 @@ def test_turning_auto_mode_off_asks_again(
 ):
     fake_api["stream_response"].side_effect = [
         asks_for(bash_call("make test")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
         asks_for(bash_call("make test")),
-        StreamResult("thread-1"),
+        StreamResult("resp_1"),
     ]
 
     run(
@@ -1207,7 +1249,7 @@ def test_auto_mode_runs_commands_with_broken_permissions_file(
     monkeypatch, console, fake_api, confirm, fake_bash, permissions_file
 ):
     permissions_file.write_text("{broken")
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     output, _ = run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
 
@@ -1220,12 +1262,12 @@ def test_auto_mode_still_refuses_when_sandbox_is_unavailable(
     monkeypatch, console, fake_api, confirm, fake_bash
 ):
     fake_api["sandbox_problem"].return_value = "bwrap isn't installed"
-    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("thread-1")]
+    fake_api["stream_response"].side_effect = [ASKS_FOR_LS, StreamResult("resp_1")]
 
     run(monkeypatch, console, [*SELECT_MODEL, "/auto", "go", "exit"])
 
     fake_bash.assert_not_called()
-    assert results_sent(fake_api)[1][0].is_error is True
+    assert "<error>" in results_sent(fake_api)[1][0].content
 
 
 # --- Colours -----------------------------------------------------------------
